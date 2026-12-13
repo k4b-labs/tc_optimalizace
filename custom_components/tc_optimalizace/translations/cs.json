@@ -1,0 +1,166 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "TČ Optimalizace",
+        "description": "Vyberte entity tepelného čerpadla (předvyplněné z integrace Teco WEB). Na začátku doporučuji režim Jen měřit: integrace pár dní nic nemění a změří výchozí stav.",
+        "data": {
+          "power": "Výkon kompresoru TČ (%)",
+          "pump": "Čerpadlo podlahového topení běží",
+          "dhw": "Ohřev TUV běží",
+          "biv": "Bivalentní zdroj (1. stupeň)",
+          "biv2": "Bivalentní zdroj (2. stupeň)",
+          "tank": "Teplota akumulační nádrže",
+          "house": "Teplota v domě",
+          "out": "Venkovní teplota",
+          "setpoint": "Požadovaná teplota v domě",
+          "target": "Vypočtená teplota vody (ekviterm)",
+          "dhw_temp": "Teplota TUV",
+          "night_active": "Noční režim aktivní",
+          "korekce": "Korekce ekvitermní teploty (ovládá se)",
+          "night": "Noční režim – zapnutí (ovládá se)",
+          "night_from": "Noční režim od (ovládá se)",
+          "night_to": "Noční režim do (ovládá se)",
+          "el_power": "Skutečný příkon TČ (volitelné, měřák)",
+          "mode": "Režim"
+        }
+      }
+    },
+    "error": {
+      "entity_missing": "Entita neexistuje nebo není vybraná"
+    },
+    "abort": {
+      "already_configured": "Integrace už je přidaná",
+      "single_instance_allowed": "Integrace už je přidaná"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "TČ Optimalizace",
+        "menu_options": {
+          "settings": "Nastavení optimalizace",
+          "entities": "Entity tepelného čerpadla"
+        }
+      },
+      "settings": {
+        "title": "Nastavení optimalizace",
+        "data": {
+          "baseline_days": "Dní měření výchozího stavu",
+          "exp_hours": "Hodin v každé větvi testu",
+          "cap_min_out": "Omezení výkonu jen nad průměrnou venkovní teplotou",
+          "hyst": "Rozšíření hystereze nádrže (± korekce)",
+          "kor_min": "Nejnižší korekce",
+          "kor_max": "Nejvyšší korekce",
+          "water_min": "Nejnižší teplota vody",
+          "guard_drop": "Pojistka: pokles teploty v domě",
+          "settle_days": "Dní mezi změnami křivky",
+          "max_writes": "Nejvýše zápisů do PLC za den",
+          "biv_kw": "Příkon bivalentního zdroje"
+        }
+      },
+      "entities": {
+        "title": "Entity tepelného čerpadla",
+        "data": {
+          "power": "Výkon kompresoru TČ (%)",
+          "pump": "Čerpadlo podlahového topení běží",
+          "dhw": "Ohřev TUV běží",
+          "biv": "Bivalentní zdroj (1. stupeň)",
+          "biv2": "Bivalentní zdroj (2. stupeň)",
+          "tank": "Teplota akumulační nádrže",
+          "house": "Teplota v domě",
+          "out": "Venkovní teplota",
+          "setpoint": "Požadovaná teplota v domě",
+          "target": "Vypočtená teplota vody (ekviterm)",
+          "dhw_temp": "Teplota TUV",
+          "night_active": "Noční režim aktivní",
+          "korekce": "Korekce ekvitermní teploty (ovládá se)",
+          "night": "Noční režim – zapnutí (ovládá se)",
+          "night_from": "Noční režim od (ovládá se)",
+          "night_to": "Noční režim do (ovládá se)",
+          "el_power": "Skutečný příkon TČ (volitelné, měřák)",
+          "mode": "Režim"
+        }
+      }
+    },
+    "error": {
+      "entity_missing": "Entita neexistuje nebo není vybraná"
+    }
+  },
+  "selector": {
+    "mode": {
+      "options": {
+        "measure": "Jen měřit",
+        "suggest": "Navrhovat (se schválením)",
+        "auto": "Automaticky"
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "stav": {
+        "name": "Stav"
+      },
+      "navrh": {
+        "name": "Návrh"
+      },
+      "posledni_akce": {
+        "name": "Poslední akce"
+      },
+      "starty_dnes_topeni": {
+        "name": "Starty TČ dnes (topení)"
+      },
+      "starty_dnes_tuv": {
+        "name": "Starty TČ dnes (TUV)"
+      },
+      "starty_24h": {
+        "name": "Starty TČ za 24 h"
+      },
+      "beh_prumer_24h": {
+        "name": "Průměrná délka běhu (24 h)"
+      },
+      "cerpadlo_podlahy_24h": {
+        "name": "Běh čerpadla podlahy (24 h)"
+      },
+      "spotreba_dnes": {
+        "name": "Odhad spotřeby dnes"
+      },
+      "spotreba_celkem": {
+        "name": "Odhad spotřeby celkem"
+      },
+      "teplo_celkem": {
+        "name": "Odhad vyrobeného tepla celkem"
+      },
+      "spotreba_na_denostupen_7d": {
+        "name": "Spotřeba na denostupeň (7 dní)"
+      },
+      "cop_7d": {
+        "name": "Odhad COP topení (7 dní)"
+      },
+      "korekce_ucena": {
+        "name": "Naučená korekce ekvitermy"
+      }
+    },
+    "select": {
+      "rezim": {
+        "name": "Režim optimalizace",
+        "state": {
+          "measure": "Jen měřit",
+          "suggest": "Navrhovat (se schválením)",
+          "auto": "Automaticky"
+        }
+      }
+    },
+    "button": {
+      "schvalit": {
+        "name": "Schválit návrh"
+      },
+      "zamitnout": {
+        "name": "Zamítnout návrh"
+      },
+      "obnovit_puvodni": {
+        "name": "Obnovit původní nastavení TČ"
+      }
+    }
+  }
+}

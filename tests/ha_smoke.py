@@ -1,0 +1,172 @@
+"""Zkouška v opravdovém Home Assistant (bez webového rozhraní): přidání integrace přes průvodce,
+entity, zápisy do „TČ“ (falešné entity Teco WEB), websocket pro panel, obnovení a odebrání.
+
+Potřebuje balík homeassistant (např. ve venv): python tests/ha_smoke.py
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import sys
+import tempfile
+from datetime import timedelta
+from types import SimpleNamespace
+
+from homeassistant import bootstrap, config_entries, core, loader
+from homeassistant.setup import async_setup_component
+from homeassistant.util import dt as dt_util
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DOMAIN = "tc_optimalizace"
+
+STATES = {
+    "sensor.tc_vykon": "0", "binary_sensor.tc_topeni_okruh_1_aktivni": "on", "binary_sensor.tc_tuv_ohrev": "off",
+    "binary_sensor.tc_bivalent_stupen_1": "off", "binary_sensor.tc_bivalent_stupen_2": "off",
+    "sensor.tc_akumulacni_nadrz_teplota": "30.1", "sensor.tc_dum_teplota": "22.5", "sensor.tc_venkovni_teplota": "1.7",
+    "number.tc_topeni_uspora_teplota": "22.5", "sensor.tc_ekv_voda_vypocet": "31", "sensor.tc_tuv_teplota": "44.7",
+    "binary_sensor.tc_nocni_rezim_aktivni": "off", "number.tc_ekv_korekce": "0.0", "switch.tc_nocni_rezim": "off",
+    "select.tc_nocni_rezim_od": "22:00", "select.tc_nocni_rezim_do": "07:00",
+}
+TIMES = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 30)]
+calls: list = []
+
+
+async def main() -> None:
+    cfg = tempfile.mkdtemp(prefix="ha_tco_")
+    shutil.copytree(os.path.join(ROOT, "custom_components"), os.path.join(cfg, "custom_components"))
+    open(os.path.join(cfg, "custom_components", "__init__.py"), "w").close()   # přednost před jinými custom_components
+    sys.path.insert(0, cfg)
+    hass = core.HomeAssistant(cfg)
+    await hass.config.async_set_time_zone("Europe/Prague")
+    loader.async_setup(hass)
+    hass.config_entries = config_entries.ConfigEntries(hass, {})
+    await bootstrap.async_load_base_functionality(hass)
+    await async_setup_component(hass, "homeassistant", {})
+    # webové části HA nejsou v této zkoušce: označit jako načtené a podstrčit náhradu http
+    for c in ("http", "frontend", "panel_custom", "websocket_api", "logbook"):
+        hass.config.components.add(c)
+
+    class FakeHttp:
+        async def async_register_static_paths(self, configs):
+            calls.append(("static", [c.url_path for c in configs]))
+    hass.http = FakeHttp()
+    await async_setup_component(hass, "persistent_notification", {})
+    hass.set_state(core.CoreState.running)
+
+    for eid, st in STATES.items():
+        attrs = {"options": TIMES} if eid.startswith("select.") else {}
+        hass.states.async_set(eid, st, attrs)
+
+    async def set_value(call):
+        calls.append(("number", call.data["entity_id"], call.data["value"]))
+        assert isinstance(call.data["value"], float)
+        hass.states.async_set(call.data["entity_id"], str(call.data["value"]))
+
+    async def sw(call, on):
+        for eid in [call.data["entity_id"]] if isinstance(call.data["entity_id"], str) else call.data["entity_id"]:
+            calls.append(("switch", eid, on))
+            hass.states.async_set(eid, "on" if on else "off")
+
+    async def sel(call):
+        calls.append(("select", call.data["entity_id"], call.data["option"]))
+        hass.states.async_set(call.data["entity_id"], call.data["option"], {"options": TIMES})
+
+    hass.services.async_register("number", "set_value", set_value)
+    async def sw_on(c):
+        await sw(c, True)
+
+    async def sw_off(c):
+        await sw(c, False)
+
+    hass.services.async_register("switch", "turn_on", sw_on)
+    hass.services.async_register("switch", "turn_off", sw_off)
+    hass.services.async_register("select", "select_option", sel)
+
+    # --- průvodce přidáním
+    assert await async_setup_component(hass, DOMAIN, {})
+    r = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+    assert r["type"] == "form", r
+    data = {k: v for k, v in [(k, None) for k in ()]}
+    from custom_components.tc_optimalizace.const import INPUTS  # noqa: E402 (cesta z config_dir)
+    data = dict(INPUTS)
+    data["mode"] = "measure"
+    r = await hass.config_entries.flow.async_configure(r["flow_id"], data)
+    assert r["type"] == "create_entry", r
+    await hass.async_block_till_done(wait_background_tasks=True)
+    entry = hass.config_entries.async_entries(DOMAIN)[0]
+    assert entry.state is config_entries.ConfigEntryState.LOADED, entry.state
+    ents = sorted(s.entity_id for s in hass.states.async_all() if "optimalizace" in s.entity_id)
+    print("entity:", len(ents))
+    for e in ents:
+        print("  ", e, "=", hass.states.get(e).state)
+    assert hass.states.get("select.tc_optimalizace_rezim").state == "measure"
+
+    # --- simulovaný provoz: kompresor běží / stojí
+    rt = entry.runtime_data
+    for i in range(6):
+        hass.states.async_set("sensor.tc_vykon", "100" if i % 2 == 0 else "0")
+        await hass.async_block_till_done(wait_background_tasks=True)
+        rt.tracker.advance(dt_util.utcnow() + timedelta(minutes=10 * (i + 1)))
+    assert not calls or all(c[0] == "static" for c in calls), calls      # Jen měřit nic nezapisuje
+
+    # --- websocket data pro panel
+    from custom_components.tc_optimalizace import ws_data  # noqa: E402
+    sent = {}
+    conn = SimpleNamespace(send_result=lambda i, d: sent.update(d=d), send_error=lambda *a: sent.update(err=a))
+    ws_data.__wrapped__(hass, conn, {"id": 1}) if hasattr(ws_data, "__wrapped__") else ws_data(hass, conn, {"id": 1})
+    assert "d" in sent, sent
+    print("panel data klíče:", sorted(sent["d"].keys())[:12], "…")
+
+    # --- režim Automaticky: hned se uloží původní hodnoty, výchozí stav se měří (zatím nic nemění)
+    await hass.services.async_call("select", "select_option", {"entity_id": "select.tc_optimalizace_rezim", "option": "auto"}, blocking=True)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    print("stav:", hass.states.get("sensor.tc_optimalizace_stav").state)
+    assert rt.opt.st["originals"]["korekce"] == 0.0 and rt.opt.st["originals"]["night_from"] == "22:00"
+
+    # integrace načetla platformu select, ta registruje vlastní select.select_option: vrátit náhradu
+    hass.services.async_register("select", "select_option", sel)
+
+    # --- vynutit hysterezi (jako by testy už proběhly) a ověřit zápisy korekce při startu / stání
+    rt.opt.st["phase"] = "curve"
+    rt.opt.st["levers"]["hyst"]["status"] = "accepted"
+    rt.opt.st["levers"]["cap"]["status"] = "accepted"
+    rt.opt.st["cap_min_out"] = -5.0
+    hass.states.async_set("sensor.tc_vykon", "80")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await asyncio.sleep(0.1)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    print("zápisy:", [c for c in calls if c[0] != "static"])
+    assert ("number", "number.tc_ekv_korekce", 2.0) in calls, calls
+    assert ("switch", "switch.tc_nocni_rezim", True) in calls, calls
+    assert ("select", "select.tc_nocni_rezim_od", "00:00") in calls, calls
+    assert ("select", "select.tc_nocni_rezim_do", "23:30") in calls, calls
+    hass.states.async_set("binary_sensor.tc_nocni_rezim_aktivni", "on")
+
+    # --- obnovit původní nastavení
+    await hass.services.async_call("button", "press", {"entity_id": "button.tc_optimalizace_obnovit_puvodni"}, blocking=True)
+    for _ in range(3):
+        rt._tick(dt_util.utcnow() + timedelta(minutes=5))
+        await hass.async_block_till_done(wait_background_tasks=True)
+        await asyncio.sleep(0.05)
+    for k in ("number.tc_ekv_korekce", "switch.tc_nocni_rezim", "select.tc_nocni_rezim_od", "select.tc_nocni_rezim_do"):
+        print("  po obnovení", k, "=", hass.states.get(k).state)
+    assert hass.states.get("switch.tc_nocni_rezim").state == "off"
+    assert hass.states.get("select.tc_nocni_rezim_od").state == "22:00"
+    assert hass.states.get("select.tc_nocni_rezim_do").state == "07:00"
+    assert rt.opt.mode == "measure"
+
+    # --- odebrání integrace: znovu nastavit „cizí“ hodnoty a ověřit, že se vrátí původní
+    hass.states.async_set("number.tc_ekv_korekce", "3.0")
+    assert (await hass.config_entries.async_remove(entry.entry_id))["require_restart"] is False
+    await hass.async_block_till_done(wait_background_tasks=True)
+    print("po odebrání korekce =", hass.states.get("number.tc_ekv_korekce").state,
+          "· entit integrace:", sum(1 for s in hass.states.async_all() if "optimalizace" in s.entity_id))
+    assert float(hass.states.get("number.tc_ekv_korekce").state) == 0.0
+    assert not os.path.exists(os.path.join(cfg, ".storage", f"{DOMAIN}.{entry.entry_id}"))
+    await hass.async_stop(force=True)
+    print("HA ZKOUŠKA OK")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

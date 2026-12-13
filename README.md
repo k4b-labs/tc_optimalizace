@@ -1,0 +1,81 @@
+# TČ Optimalizace
+
+Integrace do Home Assistantu, která sleduje tepelné čerpadlo, sama zkouší úpravy nastavení
+a vyhodnocuje, jestli pomohly. Cíl: méně startů TČ, nižší spotřeba a pořád stejná teplota v domě.
+
+Vznikla pro TČ Mitsubishi PUHZ-SW100YHA s regulací Tecomat (Exinen Smart House TZB), akumulační nádrží
+200 l a podlahovým topením bez směšovacího ventilu. Data čte z integrace [Teco WEB](https://github.com/k4b-labs/teco_web).
+
+## Co dělá
+
+1. **Měří.** Počítá starty TČ (topení a TUV zvlášť), délky běhů, běh čerpadla podlahy, teplotu v domě,
+   výkyvy nádrže, běh elektrokotle a odhaduje spotřebu elektřiny. Výsledky přepočítá na denostupně,
+   takže se dají srovnat dny s různým počasím.
+2. **Změří výchozí stav** (4 dny, nic nemění).
+3. **Otestuje omezení výkonu**: zapíná noční režim TČ (max 50 % výkonu), aby TČ běželo déle a startovalo
+   méně často. Střídá dny se zkouškou a bez ní, pak oba druhy dnů porovná. Omezení používá jen nad
+   určitou venkovní teplotou. Hranici si posune, když omezený výkon nestačí.
+   **Jak se noční režim přesně chová, si integrace zjistí sama.** Nejdřív nastaví časy 00:00–23:30 a čeká,
+   jestli se spustí. Když ne, zkusí spuštění v okamžiku času OD: čas OD posune na nejbližší půlhodinu.
+   Když se nespustí ani tak, omezení výkonu nepoužívá. Dál pořád sleduje:
+   - za jak dlouho se režim spustí a čím skončí: vypnutím přepínače, nebo až časem DO (když přepínač
+     nestačí, ukončuje ho posunutím času DO),
+   - na kolik procent kompresor při nočním režimu opravdu jede,
+   - jestli se při přepnutí mění vypočtená teplota vody nebo požadovaná teplota v domě.
+
+   Zjištění jsou v panelu. Sledování běží i v režimu Jen měřit, když noční režim zapnete ručně.
+4. **Otestuje širší hysterezi nádrže**: když TČ topí, zvedne korekci ekvitermy (+2 °C), když stojí,
+   sníží ji (−2 °C). Nádrž tak kmitá ve větším rozsahu a TČ startuje méně často.
+5. **Ladí teplotu vody**: v každém pásmu venkovní teploty snižuje korekci o 1 °C (jednou za 3 dny),
+   dokud dům drží teplotu. Když přestane, vrátí 1 °C zpět a hodnotu si pamatuje. Pak dál hlídá.
+
+Úprava, která nepomůže, se nepoužívá.
+
+## Režimy
+
+- **Jen měřit:** nic nemění (doporučený začátek).
+- **Navrhovat:** úsporné změny a začátky testů čekají na schválení (oznámení, panel nebo tlačítko).
+- **Automaticky:** všechno provádí sama.
+
+Pojistky fungují v obou řídicích režimech bez schválení:
+
+- Teplota v domě je 30 minut o 0,5 °C pod požadovanou: 6 h bez zkoušek a teplota vody v daném pásmu +1 °C.
+- Sepne elektrokotel při omezeném výkonu: omezení se ten den vypne a hranice venkovní teploty se posune o 2 °C výš.
+- Nádrž se s omezeným výkonem 2 h nenahřeje: omezení se ten den vypne.
+- Noční režim se po zapnutí neaktivuje: omezení výkonu se přestane používat.
+- Zápisů do PLC je za den víc než 120: do půlnoci se nepřepíná hystereze.
+
+## Instalace
+
+Přes HACS (Marketplace): ⋮ → Vlastní repozitáře → URL tohoto repozitáře, typ Integrace → stáhnout → restart HA.
+HACS umí jen veřejné repozitáře. Dokud je repozitář soukromý, nakopírujte složku
+`custom_components/tc_optimalizace` do `config/custom_components/` a restartujte HA.
+Pak Nastavení → Zařízení a služby → Přidat integraci → **TČ Optimalizace**. Entity Teco WEB s předponou
+`tc_` se předvyplní.
+
+V postranním menu přibude panel **TČ Optimalizace** s přehledem, srovnáním „před změnami vs. teď“,
+grafy, výsledky testů a záznamem změn.
+
+## Odebrání
+
+Odebráním integrace se vrátí původní nastavení TČ (korekce, noční režim a jeho časy), smažou se entity,
+panel i uložená data. Nikde jinde nic nezůstane. Původní nastavení jde vrátit i bez odebrání, tlačítkem
+**Obnovit původní nastavení TČ**.
+
+## Spotřeba
+
+Bez měřáku je spotřeba odhad z výkonu kompresoru a technického listu (A7/W35 11,2 kW COP 4,45; A2/W35 8,0 kW
+COP 3,62; A−7/W35 8,5 kW COP 2,89; max. příkon 5,08 kW), přesnost asi ±20–30 %. Na srovnání před a po
+změně odhad stačí. S měřákem příkonu (volba „Skutečný příkon TČ“) se použije skutečná spotřeba.
+
+## Vývoj
+
+- `py -3 tests/test_simulace.py`: simulace domu, nádrže a TČ, která projde celý postup optimalizace
+  (jen měření, automatický režim 60 dní s restartem, návrhy, obnovení, mráz).
+- `python tests/ha_smoke.py` (v prostředí s balíkem `homeassistant`): načte integraci v opravdovém HA
+  s falešnými entitami Teco WEB. Projde průvodce, entity, zápisy, data pro panel, obnovení a odebrání.
+- `python tests/panel_demo.py`: vytvoří `tests/panel_demo/index.html` s panelem nad daty ze simulace.
+
+Pevné entity_id: `sensor.tc_optimalizace_stav`, `sensor.tc_optimalizace_navrh`, `select.tc_optimalizace_rezim`,
+`button.tc_optimalizace_schvalit`, `button.tc_optimalizace_zamitnout`, `button.tc_optimalizace_obnovit_puvodni`
+a další `sensor.tc_optimalizace_*`.

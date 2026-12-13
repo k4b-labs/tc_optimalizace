@@ -1,0 +1,15 @@
+{
+  "domain": "tc_optimalizace",
+  "name": "TČ Optimalizace",
+  "after_dependencies": ["logbook"],
+  "codeowners": ["@k4b-labs"],
+  "config_flow": true,
+  "dependencies": ["frontend", "http", "panel_custom", "persistent_notification", "websocket_api"],
+  "documentation": "https://github.com/k4b-labs/tc_optimalizace",
+  "integration_type": "service",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/k4b-labs/tc_optimalizace/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "0.1.0"
+}

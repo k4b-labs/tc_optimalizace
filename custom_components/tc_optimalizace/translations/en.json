@@ -1,0 +1,166 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Heat pump optimization",
+        "description": "Select the heat pump entities (prefilled from Teco WEB). Start with Measure only: nothing is changed for a few days while the baseline is measured.",
+        "data": {
+          "power": "Compressor power (%)",
+          "pump": "Floor heating pump running",
+          "dhw": "DHW heating running",
+          "biv": "Backup heater (stage 1)",
+          "biv2": "Backup heater (stage 2)",
+          "tank": "Buffer tank temperature",
+          "house": "House temperature",
+          "out": "Outdoor temperature",
+          "setpoint": "House setpoint",
+          "target": "Weather-curve water temperature",
+          "dhw_temp": "DHW temperature",
+          "night_active": "Night mode active",
+          "korekce": "Weather-curve correction (controlled)",
+          "night": "Night mode switch (controlled)",
+          "night_from": "Night mode from (controlled)",
+          "night_to": "Night mode to (controlled)",
+          "el_power": "Real heat pump power (optional meter)",
+          "mode": "Mode"
+        }
+      }
+    },
+    "error": {
+      "entity_missing": "Entity does not exist or is not selected"
+    },
+    "abort": {
+      "already_configured": "Already configured",
+      "single_instance_allowed": "Already configured"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Heat pump optimization",
+        "menu_options": {
+          "settings": "Optimization settings",
+          "entities": "Heat pump entities"
+        }
+      },
+      "settings": {
+        "title": "Optimization settings",
+        "data": {
+          "baseline_days": "Baseline days",
+          "exp_hours": "Hours per test arm",
+          "cap_min_out": "Power cap only above outdoor average",
+          "hyst": "Tank hysteresis widening (± correction)",
+          "kor_min": "Lowest correction",
+          "kor_max": "Highest correction",
+          "water_min": "Lowest water temperature",
+          "guard_drop": "Safety: house temperature drop",
+          "settle_days": "Days between curve changes",
+          "max_writes": "Max PLC writes per day",
+          "biv_kw": "Backup heater power"
+        }
+      },
+      "entities": {
+        "title": "Heat pump entities",
+        "data": {
+          "power": "Compressor power (%)",
+          "pump": "Floor heating pump running",
+          "dhw": "DHW heating running",
+          "biv": "Backup heater (stage 1)",
+          "biv2": "Backup heater (stage 2)",
+          "tank": "Buffer tank temperature",
+          "house": "House temperature",
+          "out": "Outdoor temperature",
+          "setpoint": "House setpoint",
+          "target": "Weather-curve water temperature",
+          "dhw_temp": "DHW temperature",
+          "night_active": "Night mode active",
+          "korekce": "Weather-curve correction (controlled)",
+          "night": "Night mode switch (controlled)",
+          "night_from": "Night mode from (controlled)",
+          "night_to": "Night mode to (controlled)",
+          "el_power": "Real heat pump power (optional meter)",
+          "mode": "Mode"
+        }
+      }
+    },
+    "error": {
+      "entity_missing": "Entity does not exist or is not selected"
+    }
+  },
+  "selector": {
+    "mode": {
+      "options": {
+        "measure": "Measure only",
+        "suggest": "Suggest (with approval)",
+        "auto": "Automatic"
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "stav": {
+        "name": "Status"
+      },
+      "navrh": {
+        "name": "Suggestion"
+      },
+      "posledni_akce": {
+        "name": "Last action"
+      },
+      "starty_dnes_topeni": {
+        "name": "Starts today (heating)"
+      },
+      "starty_dnes_tuv": {
+        "name": "Starts today (DHW)"
+      },
+      "starty_24h": {
+        "name": "Starts in 24 h"
+      },
+      "beh_prumer_24h": {
+        "name": "Average run (24 h)"
+      },
+      "cerpadlo_podlahy_24h": {
+        "name": "Floor pump duty (24 h)"
+      },
+      "spotreba_dnes": {
+        "name": "Estimated energy today"
+      },
+      "spotreba_celkem": {
+        "name": "Estimated energy total"
+      },
+      "teplo_celkem": {
+        "name": "Estimated heat total"
+      },
+      "spotreba_na_denostupen_7d": {
+        "name": "Energy per degree-day (7 d)"
+      },
+      "cop_7d": {
+        "name": "Estimated heating COP (7 d)"
+      },
+      "korekce_ucena": {
+        "name": "Learned curve correction"
+      }
+    },
+    "select": {
+      "rezim": {
+        "name": "Optimization mode",
+        "state": {
+          "measure": "Measure only",
+          "suggest": "Suggest (with approval)",
+          "auto": "Automatic"
+        }
+      }
+    },
+    "button": {
+      "schvalit": {
+        "name": "Approve suggestion"
+      },
+      "zamitnout": {
+        "name": "Reject suggestion"
+      },
+      "obnovit_puvodni": {
+        "name": "Restore original heat pump settings"
+      }
+    }
+  }
+}

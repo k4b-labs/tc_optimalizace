@@ -1,0 +1,330 @@
+"""Měření provozu TČ (bez závislosti na Home Assistant, aby šlo testovat simulací).
+
+Každý vstup přichází jako změna stavu (set). Mezi změnami se hodnoty integrují v čase do hodinových
+kbelíků: doba běhu kompresoru, starty (topení / TUV zvlášť), běh čerpadla podlahy, teploty, denostupně,
+odhad tepla a elektřiny. Hodinové kbelíky se drží 21 dní, starší se sloučí do denních.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from typing import Any, Callable
+
+from .energy import START_KWH, el_kw, heat_kw
+
+KEEP_HOURS_DAYS = 21
+KEEP_DAYS = 1200
+MAX_GAP_S = 900            # delší výpadek dat (restart HA) se nepočítá
+ON_PCT = 0.5               # kompresor běží, když je výkon nad touto hodnotou
+BELOW_K = 0.25             # "pod požadovanou" = o víc než 0,25 °C níž
+OVER_K = 0.35
+
+
+def new_bucket() -> dict[str, Any]:
+    return {
+        "s": 0.0, "comp_s": 0.0, "comp_pct_s": 0.0, "heat_s": 0.0, "dhw_s": 0.0,
+        "starts_h": 0, "starts_d": 0, "run_h_s": 0.0, "run_d_s": 0.0, "run_h_min": None,
+        "pump_s": 0.0, "pump_starts": 0, "pump_run_s": 0.0, "pump_runs": 0,
+        "biv_h_s": 0.0, "biv_d_s": 0.0,
+        "house_sum": 0.0, "house_n": 0.0, "house_min": None, "house_max": None,
+        "dev_sum": 0.0, "sp_n": 0.0, "below_s": 0.0, "over_s": 0.0,
+        "out_sum": 0.0, "out_n": 0.0, "dd": 0.0,
+        "tank_sum": 0.0, "tank_n": 0.0, "tank_min": None, "tank_max": None,
+        "target_sum": 0.0, "target_n": 0.0, "kor_sum": 0.0, "kor_n": 0.0, "cap_s": 0.0,
+        "q_h": 0.0, "q_d": 0.0, "e_h": 0.0, "e_d": 0.0, "e_biv_h": 0.0, "e_biv_d": 0.0,
+        "er_h": 0.0, "er_d": 0.0, "er_n": 0.0,
+        "prof": {},
+    }
+
+
+def merge(a: dict, b: dict) -> dict:
+    out = dict(a)
+    for k, v in b.items():
+        if k == "prof":
+            p = dict(a.get("prof", {}))
+            for pk, pv in v.items():
+                p[pk] = p.get(pk, 0.0) + pv
+            out["prof"] = p
+        elif k.endswith("_min"):
+            out[k] = v if a.get(k) is None else (a[k] if v is None else min(a[k], v))
+        elif k.endswith("_max"):
+            out[k] = v if a.get(k) is None else (a[k] if v is None else max(a[k], v))
+        else:
+            out[k] = a.get(k, 0) + v
+    return out
+
+
+def _div(a: float, b: float) -> float | None:
+    return a / b if b else None
+
+
+def summarize(b: dict) -> dict[str, Any]:
+    """Odvozené ukazatele z (sloučeného) kbelíku."""
+    dd = b["dd"]
+    e_h = (b["er_h"] if b["er_n"] > 0.9 * b["s"] and b["s"] else b["e_h"]) + b["e_biv_h"]
+    e_d = (b["er_d"] if b["er_n"] > 0.9 * b["s"] and b["s"] else b["e_d"]) + b["e_biv_d"]
+    s = {
+        "hours": b["s"] / 3600,
+        "starts_h": b["starts_h"], "starts_d": b["starts_d"],
+        "run_h_avg": _div(b["run_h_s"] / 60, b["starts_h"]),
+        "run_h_min": None if b["run_h_min"] is None else b["run_h_min"] / 60,
+        "comp_h": b["heat_s"] / 3600, "comp_d": b["dhw_s"] / 3600,
+        "comp_frac": _div(b["comp_s"], b["s"]),
+        "pct_avg": _div(b["comp_pct_s"], b["comp_s"]),
+        "pump_duty": _div(b["pump_s"], b["s"]), "pump_starts": b["pump_starts"],
+        "pump_run_avg": _div(b["pump_run_s"] / 60, b["pump_runs"]),
+        "house_mean": _div(b["house_sum"], b["house_n"]),
+        "house_min": b["house_min"], "house_max": b["house_max"],
+        "dev_mean": _div(b["dev_sum"], b["sp_n"]),
+        "below_frac": _div(b["below_s"], b["sp_n"]) or 0.0,
+        "over_frac": _div(b["over_s"], b["sp_n"]) or 0.0,
+        "out_mean": _div(b["out_sum"], b["out_n"]),
+        "tank_mean": _div(b["tank_sum"], b["tank_n"]), "tank_min": b["tank_min"], "tank_max": b["tank_max"],
+        "target_mean": _div(b["target_sum"], b["target_n"]),
+        "kor_mean": _div(b["kor_sum"], b["kor_n"]),
+        "cap_frac": _div(b["cap_s"], b["s"]) or 0.0,
+        "biv_h_min": b["biv_h_s"] / 60, "biv_d_min": b["biv_d_s"] / 60,
+        "dd": dd,
+        "q_h": b["q_h"], "q_d": b["q_d"],
+        "e_h": e_h, "e_d": e_d, "e_tot": e_h + e_d,
+        "real": bool(b["er_n"] > 0.9 * b["s"] and b["s"]),
+        "cop_h": _div(b["q_h"], b["e_h"]),
+        "starts_per_dd": _div(b["starts_h"], dd) if dd >= 0.5 else None,
+        "e_per_dd": _div(e_h, dd) if dd >= 0.5 else None,
+        "comp_per_dd": _div(b["heat_s"] / 3600, dd) if dd >= 0.5 else None,
+        "biv_per_dd": _div(b["biv_h_s"] / 60, dd) if dd >= 0.5 else None,
+    }
+    return s
+
+
+class Tracker:
+    def __init__(self, tz, biv_kw: float = 3.0) -> None:
+        self.tz = tz
+        self.biv_kw = biv_kw
+        self.cur: dict[str, Any] = {}
+        self.hours: dict[str, dict] = {}
+        self.days: dict[str, dict] = {}
+        self.run: dict | None = None
+        self.pump_t0: datetime | None = None
+        self.last: datetime | None = None
+        self.profile = "base"
+        self.totals = {"e": 0.0, "q": 0.0}
+
+    # ------------------------------------------------------------ uložení
+    def to_dict(self) -> dict:
+        return {
+            "cur": self.cur, "hours": self.hours, "days": self.days, "totals": self.totals,
+            "run": None if not self.run else {**self.run, "t0": self.run["t0"].isoformat()},
+            "pump_t0": self.pump_t0.isoformat() if self.pump_t0 else None,
+            "last": self.last.isoformat() if self.last else None,
+        }
+
+    def load(self, d: dict | None) -> None:
+        if not d:
+            return
+        self.cur = d.get("cur", {})
+        self.hours = d.get("hours", {})
+        self.days = d.get("days", {})
+        self.totals = d.get("totals", self.totals)
+        for b in list(self.hours.values()) + list(self.days.values()):
+            for k, v in new_bucket().items():
+                b.setdefault(k, v)
+        r = d.get("run")
+        self.run = {**r, "t0": datetime.fromisoformat(r["t0"])} if r else None
+        self.pump_t0 = datetime.fromisoformat(d["pump_t0"]) if d.get("pump_t0") else None
+        self.last = datetime.fromisoformat(d["last"]) if d.get("last") else None
+
+    # ------------------------------------------------------------ čas
+    def local(self, ts: datetime) -> datetime:
+        return ts.astimezone(self.tz)
+
+    def hkey(self, ts: datetime) -> str:
+        return self.local(ts).strftime("%Y-%m-%d %H")
+
+    def bucket(self, key: str) -> dict:
+        b = self.hours.get(key)
+        if b is None:
+            b = self.hours[key] = new_bucket()
+        return b
+
+    # ------------------------------------------------------------ vstupy
+    def set(self, ts: datetime, key: str, value: Any) -> None:
+        self.advance(ts)
+        old = self.cur.get(key)
+        self.cur[key] = value
+        if key == "power":
+            was = old is not None and old > ON_PCT
+            now = value is not None and value > ON_PCT
+            if value is None or old is None and not now:
+                return
+            if now and not was:
+                self.run = {"t0": ts, "dhw": bool(self.cur.get("dhw")), "hk": self.hkey(ts)}
+            elif was and not now and self.run:
+                self._end_run(ts)
+        elif key == "dhw" and value and self.run:
+            self.run["dhw"] = True
+        elif key == "pump" and value is not None and old is not None and bool(value) != bool(old):
+            if value:
+                self.pump_t0 = ts
+                self.bucket(self.hkey(ts))["pump_starts"] += 1
+            elif self.pump_t0:
+                b = self.bucket(self.hkey(self.pump_t0))
+                b["pump_run_s"] += (ts - self.pump_t0).total_seconds()
+                b["pump_runs"] += 1
+                self.pump_t0 = None
+
+    def _end_run(self, ts: datetime) -> None:
+        run = self.run
+        self.run = None
+        dur = (ts - run["t0"]).total_seconds()
+        if dur <= 0 or dur > 24 * 3600:
+            return
+        b = self.bucket(run["hk"])
+        if run["dhw"]:
+            b["starts_d"] += 1
+            b["run_d_s"] += dur
+            b["e_d"] += START_KWH
+        else:
+            b["starts_h"] += 1
+            b["run_h_s"] += dur
+            b["run_h_min"] = dur if b["run_h_min"] is None else min(b["run_h_min"], dur)
+            b["e_h"] += START_KWH
+        self.totals["e"] += START_KWH
+
+    def advance(self, ts: datetime) -> None:
+        if self.last is None or ts <= self.last:
+            self.last = self.last or ts
+            return
+        if (ts - self.last).total_seconds() > MAX_GAP_S:
+            self.last = ts
+            return
+        t = self.last
+        while t < ts:
+            lt = self.local(t)
+            nxt = (lt.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)).astimezone(ts.tzinfo)
+            end = min(ts, nxt)
+            self._integrate(self.bucket(self.hkey(t)), (end - t).total_seconds())
+            t = end
+        self.last = ts
+
+    def _integrate(self, b: dict, dt: float) -> None:
+        if dt <= 0:
+            return
+        c = self.cur
+        b["s"] += dt
+        prof = b["prof"]
+        prof[self.profile] = prof.get(self.profile, 0.0) + dt
+        p = c.get("power")
+        dhw = bool(c.get("dhw"))
+        out = c.get("out")
+        if p is not None and p > ON_PCT:
+            b["comp_s"] += dt
+            b["comp_pct_s"] += p * dt
+            tw = (c.get("dhw_temp") or 45.0) + 5.0 if dhw else (c.get("tank") or 35.0)
+            q = heat_kw(p, out if out is not None else 2.0) * dt / 3600
+            e = el_kw(p, out if out is not None else 2.0, tw) * dt / 3600
+            self.totals["q"] += q
+            self.totals["e"] += e
+            if dhw:
+                b["dhw_s"] += dt
+                b["q_d"] += q
+                b["e_d"] += e
+            else:
+                b["heat_s"] += dt
+                b["q_h"] += q
+                b["e_h"] += e
+        elp = c.get("el_power")
+        if elp is not None:
+            kw = elp / 1000.0 if elp > 50 else elp
+            b["er_n"] += dt
+            b["er_d" if dhw else "er_h"] += kw * dt / 3600
+        if c.get("pump"):
+            b["pump_s"] += dt
+        if c.get("biv") or c.get("biv2"):
+            kw = self.biv_kw * (2 if c.get("biv2") else 1)
+            e = kw * dt / 3600
+            self.totals["e"] += e
+            if dhw:
+                b["biv_d_s"] += dt
+                b["e_biv_d"] += e
+            else:
+                b["biv_h_s"] += dt
+                b["e_biv_h"] += e
+        h = c.get("house")
+        sp = c.get("setpoint")
+        if h is not None:
+            b["house_sum"] += h * dt
+            b["house_n"] += dt
+            b["house_min"] = h if b["house_min"] is None else min(b["house_min"], h)
+            b["house_max"] = h if b["house_max"] is None else max(b["house_max"], h)
+            if sp is not None:
+                b["sp_n"] += dt
+                b["dev_sum"] += (h - sp) * dt
+                if h < sp - BELOW_K:
+                    b["below_s"] += dt
+                if h > sp + OVER_K:
+                    b["over_s"] += dt
+        if out is not None:
+            b["out_sum"] += out * dt
+            b["out_n"] += dt
+            b["dd"] += max(0.0, (sp if sp is not None else 22.0) - out) * dt / 86400
+        tank = c.get("tank")
+        if tank is not None:
+            b["tank_sum"] += tank * dt
+            b["tank_n"] += dt
+            b["tank_min"] = tank if b["tank_min"] is None else min(b["tank_min"], tank)
+            b["tank_max"] = tank if b["tank_max"] is None else max(b["tank_max"], tank)
+        tg = c.get("target")
+        if tg is not None:
+            b["target_sum"] += tg * dt
+            b["target_n"] += dt
+        k = c.get("korekce")
+        if k is not None:
+            b["kor_sum"] += k * dt
+            b["kor_n"] += dt
+        if c.get("night_active"):
+            b["cap_s"] += dt
+
+    # ------------------------------------------------------------ úklid
+    def prune(self, now: datetime) -> None:
+        limit = self.local(now - timedelta(days=KEEP_HOURS_DAYS)).strftime("%Y-%m-%d %H")
+        for k in [k for k in self.hours if k < limit]:
+            d = k[:10]
+            self.days[d] = merge(self.days.get(d, new_bucket()), self.hours.pop(k))
+        dlimit = self.local(now - timedelta(days=KEEP_DAYS)).strftime("%Y-%m-%d")
+        for d in [d for d in self.days if d < dlimit]:
+            del self.days[d]
+
+    # ------------------------------------------------------------ dotazy
+    def agg_hours(self, keys) -> dict:
+        b = new_bucket()
+        for k in keys:
+            if k in self.hours:
+                b = merge(b, self.hours[k])
+        return b
+
+    def hour_keys(self, start: datetime, end: datetime) -> list[str]:
+        a, z = self.hkey(start), self.hkey(end)
+        return sorted(k for k in self.hours if a <= k <= z)
+
+    def window(self, start: datetime, end: datetime, pred: Callable[[str, dict], bool] | None = None) -> dict:
+        keys = [k for k in self.hour_keys(start, end) if pred is None or pred(k, self.hours[k])]
+        return self.agg_hours(keys)
+
+    def last_hours(self, now: datetime, n: int) -> dict:
+        return self.window(now - timedelta(hours=n - 1), now)
+
+    def out_avg(self, now: datetime, hours: int = 24) -> float | None:
+        b = self.last_hours(now, hours)
+        v = _div(b["out_sum"], b["out_n"])
+        return v if v is not None else self.cur.get("out")
+
+    def day_buckets(self) -> dict[str, dict]:
+        out = {d: dict(b) for d, b in self.days.items()}
+        for k, b in self.hours.items():
+            d = k[:10]
+            out[d] = merge(out[d], b) if d in out else merge(new_bucket(), b)
+        return dict(sorted(out.items()))
+
+    def profile_bucket(self, tag: str, start: datetime, end: datetime, share: float = 0.9) -> dict:
+        """Hodiny, ve kterých byl aspoň z 90 % daný profil (pro srovnání zkouška / bez změny)."""
+        return self.window(start, end, lambda k, b: b["s"] > 0 and b["prof"].get(tag, 0.0) >= share * b["s"])
