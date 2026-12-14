@@ -42,6 +42,10 @@ PUMP_PAUSE_MAX = timedelta(minutes=60)  # nejdelší pauza čerpadla podlahy, kt
 PUMP_RESUME_WAIT = timedelta(minutes=20)
 PUMP_DROP = 0.1                        # pauza trvá, dokud dům neklesne o tolik pod požadovanou
 CURVE_REFIT = timedelta(days=7)
+# úprava se přijme, jen když v domě není chladněji: průměr nejvýš o 0,05 °C níž, čas pod požadovanou
+# (o víc než 0,25 °C) nejvýš o 2 % delší než ve dnech bez úpravy
+COMFORT_DEV = 0.05
+COMFORT_BELOW = 0.02
 # typická venkovní teplota (průměr 24 h) v pásmu – pro proložení křivky
 BAND_X = {n: (hi - 3 if lo < -50 else lo + 3 if hi > 50 else (lo + hi) / 2) for lo, hi, n in BANDS}
 
@@ -82,7 +86,7 @@ def verdict(t: dict, c: dict, lever: str = "") -> dict:
         pg = 1 - tp / cp
         ec = (t["e_per_dd"] / c["e_per_dd"] - 1) if c.get("e_per_dd") and t.get("e_per_dd") is not None else 0.0
         sg = (1 - t["starts_per_dd"] / c["starts_per_dd"]) if c.get("starts_per_dd") and t.get("starts_per_dd") is not None else 0.0
-        comfort = t["below_frac"] <= c["below_frac"] + 0.03 and (t["dev_mean"] or 0) >= (c["dev_mean"] or 0) - 0.12
+        comfort = t["below_frac"] <= c["below_frac"] + COMFORT_BELOW and (t["dev_mean"] or 0) >= (c["dev_mean"] or 0) - COMFORT_DEV
         accept = comfort and ((pg >= 0.25 and ec <= 0.02) or (ec <= -0.03 and pg >= 0))
         why = [f"starty čerpadla {'−' if pg >= 0 else '+'}{abs(pg) * 100:.0f} %",
                f"starty TČ {'−' if sg >= 0 else '+'}{abs(sg) * 100:.0f} %",
@@ -97,7 +101,7 @@ def verdict(t: dict, c: dict, lever: str = "") -> dict:
         return res
     sg = 1 - t["starts_per_dd"] / c["starts_per_dd"]
     ec = (t["e_per_dd"] / c["e_per_dd"] - 1) if c.get("e_per_dd") else 0.0
-    comfort = t["below_frac"] <= c["below_frac"] + 0.03 and (t["dev_mean"] or 0) >= (c["dev_mean"] or 0) - 0.15
+    comfort = t["below_frac"] <= c["below_frac"] + COMFORT_BELOW and (t["dev_mean"] or 0) >= (c["dev_mean"] or 0) - COMFORT_DEV
     biv = (t["biv_per_dd"] or 0) <= (c["biv_per_dd"] or 0) + 2.0
     accept = comfort and biv and ((sg >= 0.15 and ec <= 0.03) or (ec <= -0.03 and sg >= -0.05))
     why = []
