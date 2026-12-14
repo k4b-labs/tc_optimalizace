@@ -22,6 +22,8 @@ DOMAINS = {
     "dhw_temp": ["sensor"], "night_active": ["binary_sensor"], "korekce": ["number"],
     "night": ["switch"], "night_from": ["select"], "night_to": ["select"],
     "w_hi": ["number"], "w_lo": ["number"], "o_lo": ["number"], "o_hi": ["number"], "heat": ["switch"],
+    "dhw_set": ["number"], "circ": ["binary_sensor", "switch"], "summer_active": ["binary_sensor"],
+    "summer_temp": ["number"], "out24_plc": ["sensor"],
 }
 
 

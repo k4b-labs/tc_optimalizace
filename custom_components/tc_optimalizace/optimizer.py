@@ -22,6 +22,7 @@ from .const import (
     CONF_KOR_MIN, CONF_MAX_WRITES, CONF_SETTLE_DAYS, CONF_WATER_MIN, DEFAULTS, MODE_AUTO, MODE_MEASURE,
     MODE_NAMES, MODE_SUGGEST,
 )
+from . import dhw as dhw_obs
 from . import night as night_obs
 from .tracker import ON_PCT, Tracker, summarize
 
@@ -42,10 +43,13 @@ PUMP_PAUSE_MAX = timedelta(minutes=60)  # nejdelší pauza čerpadla podlahy, kt
 PUMP_RESUME_WAIT = timedelta(minutes=20)
 PUMP_DROP = 0.1                        # pauza trvá, dokud dům neklesne o tolik pod požadovanou
 CURVE_REFIT = timedelta(days=7)
-# úprava se přijme, jen když v domě není chladněji: průměr nejvýš o 0,05 °C níž, čas pod požadovanou
-# (o víc než 0,25 °C) nejvýš o 2 % delší než ve dnech bez úpravy
-COMFORT_DEV = 0.05
-COMFORT_BELOW = 0.02
+SUMMER_REFIT = timedelta(days=14)
+SUMMER_MIN = 12.0                      # letní režim nikdy pod 12 °C
+SUMMER_GUARD = timedelta(hours=2)
+# úprava se přijme, jen když v domě není znatelně chladněji: průměr nejvýš o 0,15 °C níž, čas pod
+# požadovanou (o víc než 0,25 °C) nejvýš o 3 % delší než ve dnech bez úpravy
+COMFORT_DEV = 0.15
+COMFORT_BELOW = 0.03
 # typická venkovní teplota (průměr 24 h) v pásmu – pro proložení křivky
 BAND_X = {n: (hi - 3 if lo < -50 else lo + 3 if hi > 50 else (lo + hi) / 2) for lo, hi, n in BANDS}
 
@@ -132,6 +136,11 @@ def default_state() -> dict[str, Any]:
         "cfit": {"n": 0, "ok": 0, "kor_in": 0, "kor_out": 0, "pts": None, "t": None, "result": None},
         # pauzy čerpadla podlahy přes vypínač Topení
         "pump": {"prev": None, "pause": None, "owned": False, "resume": None, "fails": 0, "n": 0},
+        # ohřev TUV – jen statistiky a vyhodnocení
+        "dhw": dhw_obs.new_state(),
+        # teplota pro letní režim: odhad teploty, nad kterou dům topení nepotřebuje
+        "summer": {"value": None, "t": None, "tb": None, "r2": None, "n": 0, "low_since": None,
+                   "block_until": None, "sdays": [], "obs": [], "prev": None},
     }
 
 
@@ -156,7 +165,7 @@ class Optimizer:
         st.update(d.get("st", {}))
         for k in LEVER_ORDER:
             st["levers"].setdefault(k, {"status": "untested", "result": None})
-        for k in ("cfit", "pump"):
+        for k in ("cfit", "pump", "dhw", "summer"):
             for kk, v in default_state()[k].items():
                 st[k].setdefault(kk, v)
         self.st = st
@@ -215,13 +224,15 @@ class Optimizer:
     def capture_originals(self, vals: dict, now: datetime) -> bool:
         if self.st["originals"] is not None:
             o = self.st["originals"]
+            if o.get("summer_temp") is None and vals.get("summer_temp") is not None:
+                o["summer_temp"] = vals["summer_temp"]
             if o.get("w_hi") is None and vals.get("w_hi") is not None and vals.get("w_lo") is not None:
                 o["w_hi"], o["w_lo"] = vals["w_hi"], vals["w_lo"]
                 self.log(now, f"Uložena původní ekvitermní křivka: voda {vals['w_hi']:.0f} / {vals['w_lo']:.0f} °C")
             return True
         if vals.get("korekce") is None or vals.get("night") is None:
             return False
-        self.st["originals"] = {k: vals.get(k) for k in ("korekce", "night", "night_from", "night_to", "w_hi", "w_lo")}
+        self.st["originals"] = {k: vals.get(k) for k in ("korekce", "night", "night_from", "night_to", "w_hi", "w_lo", "summer_temp")}
         self.log(now, "Uloženo původní nastavení: korekce {korekce}, noční režim {n} ({night_from}–{night_to})".format(
             n="zapnut" if vals.get("night") else "vypnut", **self.st["originals"]))
         return True
@@ -246,6 +257,8 @@ class Optimizer:
         elif p["kind"] == "accept_lever":
             self.st["levers"][p["data"]["lever"]]["status"] = "rejected"
             self._next_phase(now)
+        elif p["kind"] == "summer":
+            self.st["summer"]["t"] = now.isoformat()
         elif p["kind"] == "curve_fit":
             self.st["cfit"]["t"] = now.isoformat()        # další návrh nejdřív za týden
         elif p["kind"] == "curve_step":
@@ -307,6 +320,11 @@ class Optimizer:
                       result={"t": now.isoformat(), "old": list(old), "new": list(new), "slope": data["slope"]})
             self.log(now, f"Ekvitermní křivka: voda při {old[0]:.0f} °C {old[1]:.0f} → {data['w_hi']} °C, při "
                           f"{old[2]:.0f} °C {old[3]:.0f} → {data['w_lo']} °C (korekce pásem přepočtena)", "curve")
+        elif kind == "summer":
+            sm = self.st["summer"]
+            old = sm["value"] if sm["value"] is not None else data["old"]
+            sm.update(value=data["value"], t=now.isoformat())
+            self.log(now, f"Teplota pro letní režim: {old:.0f} → {data['value']:.0f} °C", "curve")
         elif kind == "curve_step":
             b = self.st["curve"][data["band"]]
             b["base"] += data["delta"]
@@ -323,6 +341,8 @@ class Optimizer:
             self.st["baseline_start"] = now.isoformat()
         night_obs.observe(self._night(), now, self.tz, vals)
         self._verify_curve(vals)
+        dhw_obs.observe(self.st["dhw"], now, self.tz, vals)
+        self._summer_observe(now, vals)
         out24 = tr.out_avg(now)
         if self.mode == MODE_MEASURE:
             tr.profile = "base" if self.st["phase"] == "baseline" else "measure"
@@ -345,6 +365,8 @@ class Optimizer:
         self._guards(now, tr, vals, out24)
         if not self.safe(now):
             self._strategy(now, tr, vals, out24)
+            if not self.st["pending"]:
+                self._summer(now, tr, vals)
         desired = self._desired(now, tr, vals, out24)
         self.status_text = self._status(now)
         return desired
@@ -591,6 +613,8 @@ class Optimizer:
 
     # ------------------------------------------------------------ ladění křivky
     def _curve(self, now: datetime, tr: Tracker, vals: dict, out24: float | None) -> None:
+        if vals.get("summer_active"):           # v letním režimu se netopí – křivka se neladí
+            return
         if self._curve_fit(now, vals):
             return
         name = band_of(out24)
@@ -724,8 +748,108 @@ class Optimizer:
                       {"w_hi": w_hi, "w_lo": w_lo, "old": list(pts), "slope": round(slope, 2)})
         return True
 
+    # ------------------------------------------------------------ letní režim
+    def _summer_observe(self, now: datetime, vals: dict) -> None:
+        sm = self.st["summer"]
+        act = vals.get("summer_active")
+        if act is None:
+            return
+        day = self.ldate(now)
+        if act and day not in sm["sdays"]:
+            sm["sdays"] = (sm["sdays"] + [day])[-120:]
+        if sm["prev"] is not None and bool(sm["prev"]) != bool(act):
+            sm["obs"] = (sm["obs"] + [{"t": now.isoformat(), "active": bool(act), "out": vals.get("out"),
+                                       "out24": vals.get("out24_plc"), "limit": vals.get("summer_temp")}])[-30:]
+        sm["prev"] = bool(act)
+
+    def summer_fit(self, tr: Tracker) -> dict | None:
+        """Z denních dat: teplo pro topení vs. venkovní teplota → teplota, nad kterou se netopí."""
+        sm = self.st["summer"]
+        pts = []
+        for d, b in tr.day_buckets().items():
+            if d in sm["sdays"]:
+                continue
+            s = summarize(b)
+            if s["hours"] < 20 or s["out_mean"] is None or s["dev_mean"] is None or s["dev_mean"] < -0.15:
+                continue
+            pts.append((s["out_mean"], s["q_h"] / (s["hours"] / 24)))
+        if len(pts) < 14:
+            return None
+        xs, ys = [x for x, _ in pts], [y for _, y in pts]
+        if max(xs) - min(xs) < 6:
+            return None
+        xm, ym = sum(xs) / len(xs), sum(ys) / len(ys)
+        sxx = sum((x - xm) ** 2 for x in xs)
+        sxy = sum((x - xm) * (y - ym) for x, y in pts)
+        syy = sum((y - ym) ** 2 for y in ys)
+        if sxx <= 0 or syy <= 0 or sxy >= 0:
+            return None
+        b = sxy / sxx
+        tb = xm - ym / b
+        r2 = sxy * sxy / (sxx * syy)
+        return {"tb": tb, "r2": r2, "n": len(pts)}
+
+    def _summer(self, now: datetime, tr: Tracker, vals: dict) -> None:
+        sm = self.st["summer"]
+        cur = vals.get("summer_temp")
+        orig = (self.st["originals"] or {}).get("summer_temp")
+        if cur is None or orig is None:
+            return
+        h, sp = vals.get("house"), vals.get("setpoint")
+        # pojistka: v letním režimu dům chladne → hranici zvednout
+        if vals.get("summer_active") and h is not None and sp is not None and h < sp - 0.3:
+            sm["low_since"] = sm["low_since"] or now.isoformat()
+            if now - datetime.fromisoformat(sm["low_since"]) >= SUMMER_GUARD and cur < orig:
+                sm["value"] = min(orig, cur + 1)
+                sm["block_until"] = (now + timedelta(days=30)).isoformat()
+                sm["low_since"] = None
+                self.log(now, f"Pojistka: v letním režimu dům chladne ({h:.1f} °C) → teplota pro letní režim "
+                              f"{cur:.0f} → {sm['value']:.0f} °C", "safety")
+            return
+        sm["low_since"] = None
+        if sm["block_until"] and now < datetime.fromisoformat(sm["block_until"]):
+            return
+        if sm["t"] and now - datetime.fromisoformat(sm["t"]) < SUMMER_REFIT:
+            return
+        fit = self.summer_fit(tr)
+        sm["t"] = now.isoformat()
+        if not fit:
+            return
+        sm.update(tb=round(fit["tb"], 1), r2=round(fit["r2"], 2), n=fit["n"])
+        if fit["r2"] < 0.6:
+            return
+        target = max(SUMMER_MIN, min(orig, round(fit["tb"] + 1)))
+        new = max(target, cur - 2)                 # nejvýš o 2 °C najednou
+        if new >= cur:
+            return
+        self._propose(now, "summer", f"Snížit teplotu pro letní režim: {cur:.0f} → {new:.0f} °C",
+                      f"Z {fit['n']} dní vychází, že nad asi {fit['tb']:.0f} °C venku dům topení nepotřebuje "
+                      f"(spolehlivost R² {fit['r2']:.2f}). Nad hranicí letního režimu se netopí, takže se netopí zbytečně "
+                      "ve slunečných přechodných dnech. Když by dům v letním režimu chladl, hranice se sama zvedne.",
+                      {"value": float(new), "old": float(cur)})
+
+    def summer_findings(self) -> list[str]:
+        sm = self.st["summer"]
+        out = []
+        ob = [o for o in sm.get("obs", []) if o.get("limit") is not None]
+        on = [o for o in ob if o["active"]]
+        if on:
+            d24 = [abs(o["out24"] - o["limit"]) for o in on if o.get("out24") is not None]
+            dnow = [abs(o["out"] - o["limit"]) for o in on if o.get("out") is not None]
+            if d24 and dnow:
+                by = "24h průměru venkovní teploty" if sum(d24) / len(d24) < sum(dnow) / len(dnow) else "okamžité venkovní teploty"
+                out.append(f"PLC zapíná letní režim podle {by} (pozorováno {len(on)}×).")
+        if sm.get("tb") is not None:
+            out.append(f"Odhad: dům nepotřebuje topit nad {sm['tb']:.1f} °C venku (z {sm['n']} dní, R² {sm['r2']:.2f}"
+                       f"{'' if (sm['r2'] or 0) >= 0.6 else ', zatím nespolehlivé'}).")
+        else:
+            out.append("Odhad teploty, nad kterou se netopí, potřebuje aspoň 14 topných dní s rozdílnou venkovní teplotou.")
+        return out
+
     # ------------------------------------------------------------ pauzy čerpadla podlahy
-    def _pump_wanted(self, now: datetime) -> bool:
+    def _pump_wanted(self, now: datetime, vals: dict | None = None) -> bool:
+        if vals and vals.get("summer_active"):
+            return False
         lev = self.st["levers"]["pump"]["status"]
         if lev == "testing" and self.exp_arm(now) != "test" or lev not in ("testing", "accepted"):
             return False
@@ -751,7 +875,7 @@ class Optimizer:
                         if self.st["exp"] and self.st["exp"]["lever"] == "pump":
                             self._next_phase(now)
                         self.log(now, "Po zapnutí Topení čerpadlo podlahy nenaběhlo → pauzy čerpadla nepoužívám", "safety")
-        wanted = self._pump_wanted(now)
+        wanted = self._pump_wanted(now, vals)
         if p["pause"]:
             start = datetime.fromisoformat(p["pause"])
             cold = h is not None and sp is not None and h <= sp - PUMP_DROP + 1e-6
@@ -809,6 +933,8 @@ class Optimizer:
         d: dict[str, Any] = {"korekce": max(-10, min(10, kor)), "night": cap}
         if self.st["cfit"]["pts"]:
             d["w_hi"], d["w_lo"] = (float(x) for x in self.st["cfit"]["pts"])
+        if self.st["summer"]["value"] is not None:
+            d["summer_temp"] = float(self.st["summer"]["value"])
         heat = self._pump_step(now, vals)
         if heat is not None:
             d["heat"] = heat

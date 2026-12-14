@@ -18,6 +18,7 @@ from .const import (
     CONF_BIV_KW, CONF_EL_POWER, CONTROL_KEYS, DEFAULTS, DOMAIN, INPUTS, MODE_MEASURE, MODE_NAMES, NAME,
     SAVE_SECONDS, STORAGE_VERSION, TICK_SECONDS,
 )
+from . import dhw as dhw_obs
 from . import night as night_obs
 from .optimizer import LEVERS, STATUS_NAMES, Optimizer, band_of
 from .tracker import summarize
@@ -302,6 +303,11 @@ class Runtime:
             "night": {k: v for k, v in self.opt._night().items() if k != "obs"},
             "cfit": self.opt.st["cfit"], "curve_verified": self.opt.curve_verified(),
             "pump": self.opt.st["pump"],
+            "dhw_stats": dhw_obs.stats(self.opt.st["dhw"], now), "dhw_findings": dhw_obs.findings(self.opt.st["dhw"], now),
+            "dhw_events": [{k: e.get(k) for k in ("t0", "dur", "temp0", "tmax", "out", "e", "restarts", "biv_s")}
+                           for e in self.opt.st["dhw"].get("events", [])[-15:][::-1]],
+            "summer": {k: v for k, v in self.opt.st["summer"].items() if k not in ("sdays", "obs")},
+            "summer_findings": self.opt.summer_findings(),
             "night_findings": night_obs.findings(self.opt._night()),
             "night_events": (self.opt._night().get("obs", {}).get("events") or [])[-12:][::-1],
         }

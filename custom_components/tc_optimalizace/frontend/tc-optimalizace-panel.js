@@ -119,7 +119,7 @@ class TcOptimalizacePanel extends HTMLElement {
     let body;
     if (this._err) body = `<div class="wrap"><div class="card wide err">Chyba: ${esc(this._err)}</div></div>`;
     else if (!d) body = `<div class="wrap"><div class="card wide">Načítám…</div></div>`;
-    else body = `<div class="wrap">${this._status(d, admin)}${this._kpis(d)}${this._compare(d)}${this._daysChart(d)}${this._hoursChart(d)}${this._levers(d)}${this._curve(d)}${this._night(d)}${this._log(d)}${this._about(d)}</div>`;
+    else body = `<div class="wrap">${this._status(d, admin)}${this._kpis(d)}${this._compare(d)}${this._daysChart(d)}${this._hoursChart(d)}${this._levers(d)}${this._curve(d)}${this._night(d)}${this._dhw(d)}${this._summer(d)}${this._log(d)}${this._about(d)}</div>`;
     this.shadowRoot.innerHTML = `<style>${css}</style><header><h1>TČ Optimalizace</h1></header>${body}`;
     this.shadowRoot.querySelectorAll("[data-act]").forEach((b) =>
       b.addEventListener("click", () => this._act(b.dataset.act, b.dataset.mode ? { mode: b.dataset.mode } : {})));
@@ -251,6 +251,31 @@ class TcOptimalizacePanel extends HTMLElement {
     }).join("");
     return `<div class="card"><h2>Testované úpravy</h2><table><tr><th>Úprava</th><th>Stav</th><th style="text-align:left">Výsledek (bez změny → se změnou)</th></tr>${rows}</table>
       <div class="muted" style="margin-top:8px">Omezení výkonu se používá jen při průměrné venkovní teplotě nad ${fmt(d.cap_min_out, 0)} °C (hranici si integrace posouvá, když nestačí).</div></div>`;
+  }
+
+  _dhw(d) {
+    const s = d.dhw_stats || {}, v = d.values || {};
+    const items = (d.dhw_findings || []).map((f) => `<li>${esc(f)}</li>`).join("");
+    const mx = Math.max(1, ...(s.hours || [0]));
+    const bars = (s.hours || []).map((n, h) => `<div title="${h}:00 – ${n}×" style="flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center">
+      <div style="width:70%;height:${(n / mx) * 60}px;background:var(--primary-color);border-radius:2px 2px 0 0"></div><div class="muted" style="font-size:10px">${h % 3 === 0 ? h : ""}</div></div>`).join("");
+    const ev = (d.dhw_events || []).map((e) => `<tr><td>${tm(e.t0)}</td><td>${fmt(e.dur, 0)} min</td><td>${fmt(e.temp0, 1)} → ${fmt(e.tmax, 1)} °C</td>
+      <td>${fmt(e.out, 1)} °C</td><td>${fmt(e.e, 2)} kWh</td><td>${e.restarts || ""}${e.biv_s > 60 ? " elektrokotel" : ""}</td></tr>`).join("");
+    return `<div class="card wide"><h2>Ohřev TUV – statistiky a co by pomohlo</h2>
+      <div class="muted" style="margin-bottom:6px">Požadovaná teplota TUV ${fmt(v.dhw_set, 0)} °C – integrace ji nemění. Teď ${fmt(v.dhw_temp, 1)} °C.</div>
+      <ul style="margin:0 0 8px 18px;padding:0">${items}</ul>
+      ${s.hours ? `<div class="muted">Ohřevy podle hodiny (posledních 14 dní)</div><div style="display:flex;height:76px;gap:1px;margin:4px 0 10px">${bars}</div>` : ""}
+      ${ev ? `<table><tr><th>Začátek</th><th>Délka</th><th>TUV</th><th>Venku</th><th>Odhad</th><th>Přerušení</th></tr>${ev}</table>` : ""}</div>`;
+  }
+
+  _summer(d) {
+    const sm = d.summer || {}, v = d.values || {}, o = d.originals || {};
+    const items = (d.summer_findings || []).map((f) => `<li>${esc(f)}</li>`).join("");
+    return `<div class="card"><h2>Letní režim</h2>
+      <table><tr><th></th><th>Teď</th><th>Původně</th></tr><tr><td>Teplota pro letní režim</td><td>${fmt(v.summer_temp, 0)} °C</td><td>${fmt(o.summer_temp, 0)} °C</td></tr>
+      <tr><td>Letní režim</td><td>${v.summer_active ? "aktivní" : "neaktivní"}</td><td></td></tr></table>
+      <ul style="margin:8px 0 0 18px;padding:0">${items}</ul>
+      <div class="muted" style="margin-top:8px">Integrace z denních dat zjišťuje, nad jakou venkovní teplotou dům topení nepotřebuje, a hranici letního režimu snižuje nejvýš o 2 °C najednou (nikdy pod 12 °C ani nad původní). Když dům v letním režimu chladne, hranici sama zvedne.</div></div>`;
   }
 
   _night(d) {

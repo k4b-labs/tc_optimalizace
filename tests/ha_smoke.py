@@ -29,6 +29,8 @@ STATES = {
     "select.tc_nocni_rezim_od": "22:00", "select.tc_nocni_rezim_do": "07:00",
     "number.tc_ekv_voda_horni": "39.0", "number.tc_ekv_voda_spodni": "26.0",
     "number.tc_ekv_venkovni_spodni": "-20.0", "number.tc_ekv_venkovni_horni": "17.0", "switch.tc_topeni": "on",
+    "number.tc_tuv_pozadovana_teplota": "44.0", "binary_sensor.tc_cirkulace_bezi": "off", "binary_sensor.tc_letni_rezim": "off",
+    "number.tc_letni_rezim_teplota": "21.0", "sensor.tc_venkovni_prumer_24h": "2.1",
 }
 TIMES = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 30)]
 calls: list = []
@@ -118,6 +120,7 @@ async def main() -> None:
     conn = SimpleNamespace(send_result=lambda i, d: sent.update(d=d), send_error=lambda *a: sent.update(err=a))
     ws_data.__wrapped__(hass, conn, {"id": 1}) if hasattr(ws_data, "__wrapped__") else ws_data(hass, conn, {"id": 1})
     assert "d" in sent, sent
+    assert "dhw_findings" in sent["d"] and "summer_findings" in sent["d"], sorted(sent["d"])
     print("panel data klíče:", sorted(sent["d"].keys())[:12], "…")
 
     # --- režim Automaticky: hned se uloží původní hodnoty, výchozí stav se měří (zatím nic nemění)
@@ -135,7 +138,8 @@ async def main() -> None:
     rt.opt.st["levers"]["hyst"]["status"] = "accepted"
     rt.opt.st["levers"]["cap"]["status"] = "accepted"
     rt.opt.st["cap_min_out"] = -5.0
-    rt.opt.st["cfit"]["pts"] = [37, 25]                     # jako by se křivka už proložila
+    rt.opt.st["cfit"]["pts"] = [37, 25]
+    rt.opt.st["summer"]["value"] = 18.0                     # jako by se křivka už proložila
     rt.opt.st["levers"]["pump"]["status"] = "accepted"
     hass.states.async_set("binary_sensor.tc_topeni_okruh_1_aktivni", "on")
     await hass.async_block_till_done(wait_background_tasks=True)
@@ -152,6 +156,8 @@ async def main() -> None:
     assert ("select", "select.tc_nocni_rezim_do", "23:30") in calls, calls
     assert ("number", "number.tc_ekv_voda_horni", 37.0) in calls, calls
     assert ("number", "number.tc_ekv_voda_spodni", 25.0) in calls, calls
+    assert ("number", "number.tc_letni_rezim_teplota", 18.0) in calls, calls
+    assert not any(c[1] == "number.tc_tuv_pozadovana_teplota" for c in calls if len(c) > 1), "TUV se nesmí měnit"
     assert ("switch", "switch.tc_topeni", False) in calls, calls          # pauza čerpadla
     assert rt.opt.st["pump"]["owned"]
     hass.states.async_set("binary_sensor.tc_nocni_rezim_aktivni", "on")
@@ -170,6 +176,7 @@ async def main() -> None:
     assert hass.states.get("select.tc_nocni_rezim_do").state == "07:00"
     assert float(hass.states.get("number.tc_ekv_voda_horni").state) == 39.0
     assert float(hass.states.get("number.tc_ekv_voda_spodni").state) == 26.0
+    assert float(hass.states.get("number.tc_letni_rezim_teplota").state) == 21.0
     assert hass.states.get("switch.tc_topeni").state == "on", "Topení se musí zapnout zpět"
     assert rt.opt.mode == "measure"
 

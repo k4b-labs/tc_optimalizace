@@ -35,9 +35,14 @@ INPUTS: dict[str, str] = {
     "o_lo": "number.tc_ekv_venkovni_spodni",                     # křivka: spodní venkovní teplota
     "o_hi": "number.tc_ekv_venkovni_horni",                      # křivka: horní venkovní teplota
     "heat": "switch.tc_topeni",                                  # topení zapnuto (test pauz čerpadla)
+    "dhw_set": "number.tc_tuv_pozadovana_teplota",               # jen čtení – integrace TUV nemění
+    "circ": "binary_sensor.tc_cirkulace_bezi",
+    "summer_active": "binary_sensor.tc_letni_rezim",
+    "summer_temp": "number.tc_letni_rezim_teplota",              # teplota pro letní režim (ovládá se)
+    "out24_plc": "sensor.tc_venkovni_prumer_24h",
 }
 REQUIRED_INPUTS = ("power", "pump", "dhw", "tank", "house", "out", "setpoint", "korekce", "night")
-CONTROL_KEYS = ("korekce", "night", "night_from", "night_to", "w_hi", "w_lo")
+CONTROL_KEYS = ("korekce", "night", "night_from", "night_to", "w_hi", "w_lo", "summer_temp")
 CONF_EL_POWER = "el_power"      # volitelně skutečný příkon TČ (W nebo kW)
 
 # --- režimy

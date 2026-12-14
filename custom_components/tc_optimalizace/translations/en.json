@@ -27,7 +27,12 @@
           "w_lo": "Curve – lower water temperature (controlled)",
           "o_lo": "Curve – lower outdoor temperature",
           "o_hi": "Curve – upper outdoor temperature",
-          "heat": "Heating switch (pump pause test, controlled)"
+          "heat": "Heating switch (pump pause test, controlled)",
+          "dhw_set": "DHW setpoint (read only)",
+          "circ": "DHW circulation running",
+          "summer_active": "Summer mode active",
+          "summer_temp": "Summer mode temperature (controlled)",
+          "out24_plc": "Outdoor temperature – 24 h average (PLC)"
         }
       }
     },
@@ -89,7 +94,12 @@
           "w_lo": "Curve – lower water temperature (controlled)",
           "o_lo": "Curve – lower outdoor temperature",
           "o_hi": "Curve – upper outdoor temperature",
-          "heat": "Heating switch (pump pause test, controlled)"
+          "heat": "Heating switch (pump pause test, controlled)",
+          "dhw_set": "DHW setpoint (read only)",
+          "circ": "DHW circulation running",
+          "summer_active": "Summer mode active",
+          "summer_temp": "Summer mode temperature (controlled)",
+          "out24_plc": "Outdoor temperature – 24 h average (PLC)"
         }
       }
     },

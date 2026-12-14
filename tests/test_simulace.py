@@ -56,6 +56,8 @@ class House:
         self.w_hi, self.w_lo, self.o_lo, self.o_hi = 39.0, 26.0, -20.0, 17.0
         self.heat = True
         self.pump_on_t = 0
+        self.dhw_t, self.dhw_set = 44.0, 44.0
+        self.summer_temp, self.out_hist = 21.0, []
 
     def tout(self, t: datetime) -> float:
         h = t.astimezone(TZ).hour + t.minute / 60
@@ -97,16 +99,28 @@ class House:
     def step(self, t: datetime) -> None:
         self._night_update(t)
         to = self.tout(t)
+        self.out_hist = (self.out_hist + [to])[-int(86400 / DT):]
+        self.summer = sum(self.out_hist) / len(self.out_hist) > self.summer_temp
         tg = self.target(to)
         lt = t.astimezone(TZ)
         self.dhw = lt.hour in (7, 13, 19) and lt.minute < 25
+        # zásobník TUV: ohřev, odběr ráno a večer, ztráty (víc při cirkulaci 6–8 a 18–21 h)
+        self.circ = lt.hour in (6, 7, 18, 19, 20)
+        if self.dhw:
+            self.dhw_t = min(self.dhw_set + 1, self.dhw_t + 0.35 * DT / 60)
+        else:
+            self.dhw_t -= (0.3 + (0.6 if self.circ else 0.0)) * DT / 3600
+            if lt.hour in (6, 18) and lt.minute >= 50:
+                self.dhw_t -= 0.6 * DT / 60
         cap = 50 if self.night_active(t) else 100
         if self.dhw:
             self.on, self.pct, self.was_dhw = True, float(cap), True
         else:
             if getattr(self, "was_dhw", False):
                 self.on, self.was_dhw = False, False
-            if not self.on and self.tt < tg - 4:
+            if self.summer:
+                self.on = False
+            elif not self.on and self.tt < tg - 4:
                 self.on, self.on_s = True, 0
             elif self.on and self.tt > tg + 2:
                 self.on = False
@@ -126,7 +140,7 @@ class House:
         ths = round(self.th, 1)
         self.pump_t += DT
         was = self.pump
-        if not self.heat:
+        if not self.heat or self.summer:
             self.pump = False
         elif ths < self.setpoint:
             self.pump = True
@@ -147,7 +161,8 @@ class House:
         return {
             "power": round(self.pct), "pump": self.pump, "dhw": self.dhw, "biv": self.biv, "biv2": False,
             "tank": round(self.tt, 1), "house": round(self.th, 1), "out": round(to, 1),
-            "setpoint": self.setpoint, "target": float(self.target(to)), "dhw_temp": 45.0,
+            "setpoint": self.setpoint, "target": float(self.target(to)), "dhw_temp": round(self.dhw_t, 1),
+            "dhw_set": self.dhw_set, "circ": self.circ, "summer_active": self.summer, "summer_temp": self.summer_temp,
             "night_active": self.night_active(t), "korekce": float(self.korekce), "night": self.night,
             "night_from": self.night_from, "night_to": self.night_to,
             "w_hi": self.w_hi, "w_lo": self.w_lo, "o_lo": self.o_lo, "o_hi": self.o_hi, "heat": self.heat,
@@ -157,7 +172,7 @@ class House:
         n = 0
         if d.get("korekce") is not None and d["korekce"] != self.korekce:
             self.korekce, n = int(d["korekce"]), n + 1
-        for k in ("night", "night_from", "night_to", "w_hi", "w_lo", "heat"):
+        for k in ("night", "night_from", "night_to", "w_hi", "w_lo", "heat", "summer_temp"):
             if k in d and d[k] is not None and getattr(self, k) != d[k]:
                 setattr(self, k, d[k])
                 n += 1
@@ -297,6 +312,29 @@ def main() -> None:
     assert max(seen["hi"]) <= 45 and min(seen["lo"]) >= 24, seen
     assert len(fits) <= 6, "křivka se nemá přepisovat pořád dokola"
     assert lastw["below_frac"] < 0.1
+    # 8) jaro: teplota pro letní režim se naučí z dat, TUV statistiky
+    from tco.dhw import findings as dhw_findings, stats as dhw_stats
+    opt, tr, h, st = run(60, "auto", House(cold=8.0, swing=6.0))
+    sm = opt.st["summer"]
+    print(f"[8] Jaro: letní režim {h.summer_temp:.0f} °C (odhad bez topení nad {sm['tb']} °C, R² {sm['r2']}, dní {sm['n']})")
+    for f in opt.summer_findings():
+        print("     -", f)
+    t_end = START + timedelta(days=60)
+    ds = dhw_stats(opt.st["dhw"], t_end)
+    print(f"    TUV: {ds['n']} ohřevů, {ds['per_day']:.1f}/den, start {ds['temp0_med']} °C, ztráty {ds['loss_nocirc']} / {ds['loss_circ']} K/h")
+    for f in dhw_findings(opt.st["dhw"], t_end):
+        print("     -", f)
+    lastw = summarize(tr.window(START + timedelta(days=53), t_end))
+    assert 12 <= h.summer_temp < 21, h.summer_temp
+    assert h.dhw_set == 44.0, "požadovaná TUV se nesmí měnit"
+    assert ds["n"] >= 40 and abs(ds["per_day"] - 3) < 0.3, ds
+    # krátké přerušení ohřevu (do 10 min) se počítá jako jeden ohřev s přerušením
+    from tco.dhw import new_state, observe
+    dd, t0 = new_state(), START
+    for m, on in ((0, False), (1, True), (6, False), (9, True), (20, False), (45, False)):
+        observe(dd, t0 + timedelta(minutes=m), TZ, {"dhw": on, "dhw_temp": 40.0 + m / 5, "out": 3.0, "power": 60 if on else 0})
+    assert len(dd["events"]) == 1 and dd["events"][0]["restarts"] == 1, dd["events"]
+    assert lastw["below_frac"] < 0.1, lastw["below_frac"]
     # 6) noční režim: integrace sama zjistí, jak se spouští a čím končí
     from tco.night import findings
     for sem, delay, off, expect in (("window", 0, "switch", "window"), ("edge", 15, "switch", "edge"),

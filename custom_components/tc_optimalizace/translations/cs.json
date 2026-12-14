@@ -27,7 +27,12 @@
           "w_lo": "Ekviterm – spodní teplota vody (ovládá se)",
           "o_lo": "Ekviterm – spodní venkovní teplota",
           "o_hi": "Ekviterm – horní venkovní teplota",
-          "heat": "Topení – vypínač (test pauz čerpadla, ovládá se)"
+          "heat": "Topení – vypínač (test pauz čerpadla, ovládá se)",
+          "dhw_set": "TUV požadovaná teplota (jen čtení)",
+          "circ": "Cirkulace TUV běží",
+          "summer_active": "Letní režim aktivní",
+          "summer_temp": "Teplota pro letní režim (ovládá se)",
+          "out24_plc": "Venkovní teplota – průměr 24 h (PLC)"
         }
       }
     },
@@ -89,7 +94,12 @@
           "w_lo": "Ekviterm – spodní teplota vody (ovládá se)",
           "o_lo": "Ekviterm – spodní venkovní teplota",
           "o_hi": "Ekviterm – horní venkovní teplota",
-          "heat": "Topení – vypínač (test pauz čerpadla, ovládá se)"
+          "heat": "Topení – vypínač (test pauz čerpadla, ovládá se)",
+          "dhw_set": "TUV požadovaná teplota (jen čtení)",
+          "circ": "Cirkulace TUV běží",
+          "summer_active": "Letní režim aktivní",
+          "summer_temp": "Teplota pro letní režim (ovládá se)",
+          "out24_plc": "Venkovní teplota – průměr 24 h (PLC)"
         }
       }
     },

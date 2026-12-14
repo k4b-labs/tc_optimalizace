@@ -37,11 +37,25 @@ Vznikla pro TČ Mitsubishi PUHZ-SW100YHA s regulací Tecomat (Exinen Smart House
    vody. Sedí pak sklon i posun a pásma, která ještě nezažila, začnou z lepšího odhadu. Předtím si ověří,
    že PLC opravdu počítá teplotu vody jako přímku mezi body. Body venkovní teploty nemění: určují jen,
    kde přímka začíná a končí, a stejnou přímku popíšou i s jinými hodnotami.
+   Sklon mění, jen když zná pásma aspoň 8 °C od sebe, a to nejvýš o 0,1 za jednu úpravu
+   a o 2 °C na bod.
+7. **Učí se teplotu pro letní režim**: z denních dat (teplo do topení proti venkovní teplotě) odhadne,
+   nad jakou venkovní teplotou dům topení nepotřebuje. Hranici letního režimu podle toho snižuje,
+   nejvýš o 2 °C najednou, nikdy pod 12 °C ani nad původní hodnotu. Když dům v letním režimu
+   chladne, hranici sama zvedne.
+8. **Sleduje ohřev TUV** (jen měří a vyhodnocuje, **požadovanou teplotu TUV nemění**). Zaznamenává:
+   - kolikrát denně a kdy se ohřívá, jak dlouho a od jaké do jaké teploty,
+   - krátká přerušení ohřevu, ohřevy s elektrokotlem a odhad spotřeby,
+   - chladnutí zásobníku s cirkulací a bez ní.
+
+   Z toho v panelu ukazuje, co by pomohlo, třeba kolik by ušetřil ohřev v nejteplejší části dne.
 
 Nižší teplota vody znamená lepší COP. Čerpadlo podlahy přitom běží déle v kuse a spíná méně často,
 protože místnost dohřívá pomalu chladnější vodou. Ladění křivky tedy snižuje i spínání podlahy.
 
-Úprava, která nepomůže, se nepoužívá. Odebrání integrace vrátí i původní body křivky.
+Úprava se nechá, jen když pomůže a v domě přitom není znatelně chladněji: průměr nejvýš o 0,15 °C níž
+a čas pod požadovanou teplotou se smí prodloužit nejvýš o 3 %. Odebrání integrace vrátí i původní body křivky
+a teplotu pro letní režim.
 
 ## Režimy
 
