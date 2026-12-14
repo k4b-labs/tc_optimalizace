@@ -321,4 +321,4 @@ class TcOptimalizacePanel extends HTMLElement {
   }
 }
 
-customElements.define("tc-optimalizace-panel", TcOptimalizacePanel);
+if (!customElements.get("tc-optimalizace-panel")) customElements.define("tc-optimalizace-panel", TcOptimalizacePanel);
