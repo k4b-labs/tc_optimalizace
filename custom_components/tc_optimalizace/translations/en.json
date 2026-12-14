@@ -66,7 +66,11 @@
           "guard_drop": "Safety: house temperature drop",
           "settle_days": "Days between curve changes",
           "max_writes": "Max PLC writes per day",
-          "biv_kw": "Backup heater power"
+          "biv_kw": "Backup heater power",
+          "support_reminder": "Remind me about supporting the project (once a month)"
+        },
+        "data_description": {
+          "support_reminder": "A notification with a GitHub Sponsors link, at most once every 30 days."
         }
       },
       "entities": {

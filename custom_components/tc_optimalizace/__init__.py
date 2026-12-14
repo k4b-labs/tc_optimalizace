@@ -18,6 +18,7 @@ from homeassistant.helpers.typing import ConfigType
 
 from .const import DOMAIN, MODES, NAME, PANEL_COMPONENT, PANEL_URL, STATIC_URL
 from .runtime import Runtime, async_restore_on_remove
+from .support import async_setup_support
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = ["sensor", "select", "button"]
@@ -94,6 +95,7 @@ async def _register_panel(hass: HomeAssistant) -> None:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    await async_setup_support(hass, DOMAIN, NAME)
     rt = Runtime(hass, entry)
     entry.runtime_data = rt
     await rt.async_start()

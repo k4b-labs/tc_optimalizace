@@ -6,6 +6,11 @@ a vyhodnocuje, jestli pomohly. Cíl: méně startů TČ, nižší spotřeba a po
 Vznikla pro TČ Mitsubishi PUHZ-SW100YHA s regulací Tecomat (Exinen Smart House TZB), akumulační nádrží
 200 l a podlahovým topením bez směšovacího ventilu. Data čte z integrace [Teco WEB](https://github.com/k4b-labs/teco_web).
 
+<p align="center">
+  Líbí se vám moje práce? Budu rád za jakoukoli podporu. ❤️<br>
+  <a href="https://github.com/sponsors/k4b-labs"><img src="https://img.shields.io/badge/Podpořit_na-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Podpořit na GitHub Sponsors"></a>
+</p>
+
 ## Co dělá
 
 1. **Měří.** Počítá starty TČ (topení a TUV zvlášť), délky běhů, běh čerpadla podlahy, teplotu v domě,
@@ -93,6 +98,12 @@ panel i uložená data. Nikde jinde nic nezůstane. Původní nastavení jde vr�
 Bez měřáku je spotřeba odhad z výkonu kompresoru a technického listu (A7/W35 11,2 kW COP 4,45; A2/W35 8,0 kW
 COP 3,62; A−7/W35 8,5 kW COP 2,89; max. příkon 5,08 kW), přesnost asi ±20–30 %. Na srovnání před a po
 změně odhad stačí. S měřákem příkonu (volba „Skutečný příkon TČ“) se použije skutečná spotřeba.
+
+## Podpora projektu
+
+Integrace je zdarma a s otevřeným kódem. Pokud se vám moje práce líbí a šetří vám čas, budu rád za podporu přes GitHub Sponsors. Jednorázově i měsíčně, GitHub si z darů od jednotlivců nebere žádný poplatek. Integrace jednou za měsíc připomene podporu upozorněním; vypnete ho v nastavení integrace.
+
+<p align="center"><a href="https://github.com/sponsors/k4b-labs"><img src="https://img.shields.io/badge/Podpořit_na-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Podpořit na GitHub Sponsors"></a></p>
 
 ## Vývoj
 

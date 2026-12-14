@@ -9,6 +9,7 @@ from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResu
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import selector
 
+from .support import CONF_SUPPORT_REMINDER
 from .const import (
     CONF_BASELINE_DAYS, CONF_BIV_KW, CONF_CAP_MIN_OUT, CONF_EL_POWER, CONF_EXP_HOURS, CONF_GUARD_DROP, CONF_HYST,
     CONF_KOR_MAX, CONF_KOR_MIN, CONF_MAX_WRITES, CONF_MODE, CONF_SETTLE_DAYS, CONF_WATER_MIN, DEFAULTS, DOMAIN,
@@ -62,6 +63,7 @@ def _settings_schema(cur: dict) -> vol.Schema:
         vol.Required(CONF_SETTLE_DAYS, default=g(CONF_SETTLE_DAYS)): _num(2, 10, 1, "dní"),
         vol.Required(CONF_MAX_WRITES, default=g(CONF_MAX_WRITES)): _num(20, 400, 10),
         vol.Required(CONF_BIV_KW, default=g(CONF_BIV_KW)): _num(0, 12, 0.5, "kW"),
+        vol.Optional(CONF_SUPPORT_REMINDER, default=cur.get(CONF_SUPPORT_REMINDER, True)): bool,
     })
 
 

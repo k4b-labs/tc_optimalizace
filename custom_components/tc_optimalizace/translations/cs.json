@@ -66,7 +66,11 @@
           "guard_drop": "Pojistka: pokles teploty v domě",
           "settle_days": "Dní mezi změnami křivky",
           "max_writes": "Nejvýše zápisů do PLC za den",
-          "biv_kw": "Příkon bivalentního zdroje"
+          "biv_kw": "Příkon bivalentního zdroje",
+          "support_reminder": "Připomínat podporu projektu (jednou za měsíc)"
+        },
+        "data_description": {
+          "support_reminder": "Upozornění s odkazem na GitHub Sponsors, nejvýše jednou za 30 dní."
         }
       },
       "entities": {

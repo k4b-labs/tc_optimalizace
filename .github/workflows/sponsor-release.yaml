@@ -1,0 +1,34 @@
+# Ke každému vydání připíše na konec poznámek tlačítko GitHub Sponsors
+# (zobrazí se i v Marketplace u aktualizace). Stejný soubor ve všech projektech K4B Labs.
+name: Podpora ve vydání
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  sponsor:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Připsat tlačítko GitHub Sponsors
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release view "$TAG" -R "$REPO" --json body -q .body > notes.md
+          if grep -q "github.com/sponsors/k4b-labs" notes.md; then exit 0; fi
+          cat >> notes.md <<'EOF'
+
+          ---
+
+          <p align="center">
+            Líbí se vám moje práce? Budu rád za jakoukoli podporu. ❤️<br>
+            Like my work? Any support is appreciated.<br>
+            <a href="https://github.com/sponsors/k4b-labs"><img src="https://img.shields.io/badge/Sponsor_on-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub Sponsors"></a>
+          </p>
+          EOF
+          gh release edit "$TAG" -R "$REPO" --notes-file notes.md
