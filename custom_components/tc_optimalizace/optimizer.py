@@ -28,14 +28,29 @@ from .tracker import ON_PCT, Tracker, summarize
 LEVERS = {
     "cap": "Omezení výkonu TČ (noční režim, max 50 %)",
     "hyst": "Širší hystereze nádrže (korekce ± při běhu / stání)",
+    "pump": "Delší pauzy čerpadla podlahy (Topení vypnout, dokud dům neklesne o 0,1 °C)",
 }
-LEVER_ORDER = ["cap", "hyst"]
+LEVER_ORDER = ["cap", "hyst", "pump"]
+TC_LEVERS = ("cap", "hyst")             # páky na četnost startů TČ
 SETTLE_H = 3            # hodin po přepnutí větve testu se nehodnotí (setrvačnost)
 SAFE_H = 6              # jak dlouho po zásahu pojistky nic nezkouší
 GUARD_MIN = 30          # minut pod hranicí, než pojistka zasáhne
 EXP_MAX_DAYS = 28
 NIGHT_FROM, NIGHT_TO = "00:00", "23:30"
 NIGHT_WAIT = timedelta(minutes=20)     # tolik se čeká, než se noční režim po nastavení projeví
+PUMP_PAUSE_MAX = timedelta(minutes=60)  # nejdelší pauza čerpadla podlahy, kterou integrace drží
+PUMP_RESUME_WAIT = timedelta(minutes=20)
+PUMP_DROP = 0.1                        # pauza trvá, dokud dům neklesne o tolik pod požadovanou
+CURVE_REFIT = timedelta(days=7)
+# typická venkovní teplota (průměr 24 h) v pásmu – pro proložení křivky
+BAND_X = {n: (hi - 3 if lo < -50 else lo + 3 if hi > 50 else (lo + hi) / 2) for lo, hi, n in BANDS}
+
+
+def curve_line(pts, o: float) -> float:
+    """Teplota vody podle ekvitermy PLC: přímka mezi body (o_lo, w_hi) a (o_hi, w_lo), mimo ně konstantní."""
+    o_lo, w_hi, o_hi, w_lo = pts
+    o = min(o_hi, max(o_lo, o))
+    return w_hi + (w_lo - w_hi) * (o - o_lo) / (o_hi - o_lo)
 STATUS_NAMES = {
     "untested": "čeká na test", "testing": "testuje se", "accepted": "používá se", "rejected": "nepomohlo",
     "skipped": "vynecháno", "broken": "nefunguje", "not_needed": "není potřeba", "awaiting": "čeká na schválení",
@@ -52,9 +67,31 @@ def band_of(t: float | None) -> str:
     return BANDS[-1][2]
 
 
-def verdict(t: dict, c: dict) -> dict:
+def _per_dd(s: dict, key: str) -> float | None:
+    return s[key] / s["dd"] if s.get("dd") and s["dd"] >= 0.5 and s.get(key) is not None else None
+
+
+def verdict(t: dict, c: dict, lever: str = "") -> dict:
     """Porovná zkoušku (t) a srovnání bez změny (c); obojí výstup summarize()."""
     res: dict[str, Any] = {"test": t, "ctrl": c}
+    if lever == "pump":
+        tp, cp = _per_dd(t, "pump_starts"), _per_dd(c, "pump_starts")
+        if not (tp is not None and cp):
+            res.update(accept=False, reason="málo dat (chybí topná sezóna)")
+            return res
+        pg = 1 - tp / cp
+        ec = (t["e_per_dd"] / c["e_per_dd"] - 1) if c.get("e_per_dd") and t.get("e_per_dd") is not None else 0.0
+        sg = (1 - t["starts_per_dd"] / c["starts_per_dd"]) if c.get("starts_per_dd") and t.get("starts_per_dd") is not None else 0.0
+        comfort = t["below_frac"] <= c["below_frac"] + 0.03 and (t["dev_mean"] or 0) >= (c["dev_mean"] or 0) - 0.12
+        accept = comfort and ((pg >= 0.25 and ec <= 0.02) or (ec <= -0.03 and pg >= 0))
+        why = [f"starty čerpadla {'−' if pg >= 0 else '+'}{abs(pg) * 100:.0f} %",
+               f"starty TČ {'−' if sg >= 0 else '+'}{abs(sg) * 100:.0f} %",
+               f"spotřeba {'+' if ec >= 0 else '−'}{abs(ec) * 100:.0f} %"]
+        if not comfort:
+            why.append("v domě chladněji")
+        res.update(accept=accept, pump_gain=pg, starts_gain=sg, energy_change=ec, comfort_ok=comfort, biv_ok=True,
+                   reason=", ".join(why))
+        return res
     if not (t.get("starts_per_dd") is not None and c.get("starts_per_dd")):
         res.update(accept=False, reason="málo dat (chybí topná sezóna)")
         return res
@@ -87,6 +124,10 @@ def default_state() -> dict[str, Any]:
         # "edge" = spustí se až v okamžiku času OD; "broken" = nepodařilo se ho spustit
         "night": {"stage": "window", "method": None, "slot": None, "applied": None, "want": None,
                   "fails": 0, "delay": None, "off_needs_do": False, "off_since": None},
+        # ekvitermní křivka: ověření vzorce PLC a proložení naučených pásem
+        "cfit": {"n": 0, "ok": 0, "kor_in": 0, "kor_out": 0, "pts": None, "t": None, "result": None},
+        # pauzy čerpadla podlahy přes vypínač Topení
+        "pump": {"prev": None, "pause": None, "owned": False, "resume": None, "fails": 0, "n": 0},
     }
 
 
@@ -111,6 +152,9 @@ class Optimizer:
         st.update(d.get("st", {}))
         for k in LEVER_ORDER:
             st["levers"].setdefault(k, {"status": "untested", "result": None})
+        for k in ("cfit", "pump"):
+            for kk, v in default_state()[k].items():
+                st[k].setdefault(kk, v)
         self.st = st
 
     # ------------------------------------------------------------ pomocné
@@ -166,10 +210,14 @@ class Optimizer:
 
     def capture_originals(self, vals: dict, now: datetime) -> bool:
         if self.st["originals"] is not None:
+            o = self.st["originals"]
+            if o.get("w_hi") is None and vals.get("w_hi") is not None and vals.get("w_lo") is not None:
+                o["w_hi"], o["w_lo"] = vals["w_hi"], vals["w_lo"]
+                self.log(now, f"Uložena původní ekvitermní křivka: voda {vals['w_hi']:.0f} / {vals['w_lo']:.0f} °C")
             return True
         if vals.get("korekce") is None or vals.get("night") is None:
             return False
-        self.st["originals"] = {k: vals.get(k) for k in ("korekce", "night", "night_from", "night_to")}
+        self.st["originals"] = {k: vals.get(k) for k in ("korekce", "night", "night_from", "night_to", "w_hi", "w_lo")}
         self.log(now, "Uloženo původní nastavení: korekce {korekce}, noční režim {n} ({night_from}–{night_to})".format(
             n="zapnut" if vals.get("night") else "vypnut", **self.st["originals"]))
         return True
@@ -194,6 +242,8 @@ class Optimizer:
         elif p["kind"] == "accept_lever":
             self.st["levers"][p["data"]["lever"]]["status"] = "rejected"
             self._next_phase(now)
+        elif p["kind"] == "curve_fit":
+            self.st["cfit"]["t"] = now.isoformat()        # další návrh nejdřív za týden
         elif p["kind"] == "curve_step":
             b = self.st["curve"].get(p["data"]["band"])
             if b:
@@ -240,6 +290,19 @@ class Optimizer:
             self.st["levers"][data["lever"]]["status"] = "accepted"
             self.log(now, f"{LEVERS[data['lever']]}: používá se trvale", "experiment")
             self._next_phase(now)
+        elif kind == "curve_fit":
+            old = tuple(data["old"])
+            new = (old[0], data["w_hi"], old[2], data["w_lo"])
+            for name, b in self.st["curve"].items():
+                x = BAND_X[name]
+                b["base"] = int(round(curve_line(old, x) + b["base"] - curve_line(new, x)))
+            cf = self.st["cfit"]
+            cf["sig"] = [list(x) for x in sorted((n, b["base"]) for n, b in self.st["curve"].items()
+                                                 if b["state"] == "found")]
+            cf.update(pts=[data["w_hi"], data["w_lo"]], t=now.isoformat(),
+                      result={"t": now.isoformat(), "old": list(old), "new": list(new), "slope": data["slope"]})
+            self.log(now, f"Ekvitermní křivka: voda při {old[0]:.0f} °C {old[1]:.0f} → {data['w_hi']} °C, při "
+                          f"{old[2]:.0f} °C {old[3]:.0f} → {data['w_lo']} °C (korekce pásem přepočtena)", "curve")
         elif kind == "curve_step":
             b = self.st["curve"][data["band"]]
             b["base"] += data["delta"]
@@ -255,13 +318,22 @@ class Optimizer:
         if self.st["baseline_start"] is None:
             self.st["baseline_start"] = now.isoformat()
         night_obs.observe(self._night(), now, self.tz, vals)
+        self._verify_curve(vals)
         out24 = tr.out_avg(now)
         if self.mode == MODE_MEASURE:
             tr.profile = "base" if self.st["phase"] == "baseline" else "measure"
             self.status_text = self._status(now)
+            out: dict[str, Any] = {}
             if self.st["restore"] and self.st["originals"]:
-                return {k: v for k, v in self.st["originals"].items() if v is not None}
-            return None
+                out = {k: v for k, v in self.st["originals"].items() if v is not None}
+            p = self.st["pump"]
+            if p["owned"]:                      # topení vypnula integrace → zapnout zpět
+                p["pause"] = None
+                if vals.get("heat"):
+                    p["owned"] = False
+                else:
+                    out["heat"] = True
+            return out or None
         if not self.capture_originals(vals, now):
             self.status_text = "Čekám na hodnoty z TČ"
             return None
@@ -394,8 +466,8 @@ class Optimizer:
         msg = f"Pojistka: {why} → {SAFE_H} h bez zkoušek"
         if raise_curve:
             b = self.st["curve"].get(band_of(out24))
-            orig = int(round((self.st["originals"] or {}).get("korekce") or 0))
-            if b and b["base"] < min(self.c(CONF_KOR_MAX), orig + 2):
+            if b and b["base"] < self.c(CONF_KOR_MAX) and b.get("guard", 0) < 2:
+                b["guard"] = b.get("guard", 0) + 1
                 b["base"] += 1
                 b["state"] = "found"
                 b["since"] = now.isoformat()
@@ -424,9 +496,13 @@ class Optimizer:
                 self.log(now, f"Výchozí stav změřen ({days} dní): {per_day:.0f} startů TČ za den na topení, "
                               f"průměrný běh {base['run_h_avg'] or 0:.0f} min", "baseline")
                 if per_day <= 10:
-                    for k in LEVER_ORDER:
+                    for k in TC_LEVERS:
                         self.st["levers"][k]["status"] = "not_needed"
-                    self.log(now, "TČ nestartuje často, testy omezení spínání nejsou potřeba")
+                    self.log(now, "TČ nestartuje často, testy omezení spínání TČ nejsou potřeba")
+                pump_day = (base["pump_starts"] or 0) / max(1.0, base["hours"] / 24)
+                if pump_day <= 12:
+                    self.st["levers"]["pump"]["status"] = "not_needed"
+                    self.log(now, f"Čerpadlo podlahy spíná jen {pump_day:.0f}× denně, test pauz není potřeba")
                 self._next_phase(now)
             return
         if ph == "levers":
@@ -436,6 +512,9 @@ class Optimizer:
                     self._propose(now, "accept_lever", f"Používat trvale: {LEVERS[k]}",
                                   f"Výsledek testu: {(lev['result'] or {}).get('reason', '')}.", {"lever": k})
                     return
+            if self.st["levers"]["pump"]["status"] == "untested" and vals.get("heat") is None:
+                self.st["levers"]["pump"]["status"] = "skipped"
+                self.log(now, "Test pauz čerpadla vynechán: chybí vypínač Topení")
             for k in LEVER_ORDER:
                 if self.st["levers"][k]["status"] == "untested":
                     self._propose(now, "start_exp", f"Vyzkoušet: {LEVERS[k]}",
@@ -492,7 +571,7 @@ class Optimizer:
         enough = t["hours"] >= need and c["hours"] >= need and t["dd"] >= need / 24 * 2 and c["dd"] >= need / 24 * 2
         if not enough and not timeout:
             return
-        res = verdict(t, c)
+        res = verdict(t, c, lever)
         res["t"] = now.isoformat()
         self.st["levers"][lever]["result"] = res
         if res["accept"]:
@@ -508,6 +587,8 @@ class Optimizer:
 
     # ------------------------------------------------------------ ladění křivky
     def _curve(self, now: datetime, tr: Tracker, vals: dict, out24: float | None) -> None:
+        if self._curve_fit(now, vals):
+            return
         name = band_of(out24)
         b = self._band(name, now)
         since = datetime.fromisoformat(b["since"])
@@ -553,10 +634,137 @@ class Optimizer:
             order = [n for _, _, n in BANDS]
             i = order.index(name)
             near = sorted((abs(order.index(n) - i), n) for n in bands)
-            base = bands[near[0][1]]["base"] if near else int(round((self.st["originals"] or {}).get("korekce") or 0))
+            if self.st["cfit"]["pts"]:
+                base = 0                     # křivka už je proložená naučenými pásmy
+            else:
+                base = bands[near[0][1]]["base"] if near else int(round((self.st["originals"] or {}).get("korekce") or 0))
             bands[name] = {"base": base, "state": "descending", "since": now.isoformat()}
             self.log(now, f"Nové pásmo venkovní teploty {name}: začínám s korekcí {base:+d} °C", "curve")
         return bands[name]
+
+    # ------------------------------------------------------------ celá ekvitermní křivka
+    def _pts(self, vals: dict) -> tuple[float, float, float, float] | None:
+        try:
+            pts = tuple(float(vals[k]) for k in ("o_lo", "w_hi", "o_hi", "w_lo"))
+        except (KeyError, TypeError, ValueError):
+            return None
+        return pts if pts[2] - pts[0] >= 5 else None
+
+    def _verify_curve(self, vals: dict) -> None:
+        """Ověřuje, že PLC počítá teplotu vody jako přímku mezi body (jinak se body neměnit)."""
+        pts, tg, out = self._pts(vals), vals.get("target"), vals.get("out")
+        if pts is None or tg is None or out is None:
+            return
+        cf = self.st["cfit"]
+        e = tg - curve_line(pts, out)
+        kor = vals.get("korekce") or 0
+        cf["n"] += 1
+        if abs(e) <= 1.0:
+            cf["ok"] += 1
+            if abs(kor) >= 2:
+                cf["kor_out"] += 1
+        elif abs(e - kor) <= 1.0:
+            cf["ok"] += 1
+            cf["kor_in"] += 1
+        if cf["n"] > 4000:
+            for k in ("n", "ok", "kor_in", "kor_out"):
+                cf[k] //= 2
+
+    def curve_verified(self) -> bool | None:
+        cf = self.st["cfit"]
+        if cf["n"] < 120:
+            return None
+        return cf["ok"] / cf["n"] >= 0.9
+
+    def _curve_fit(self, now: datetime, vals: dict) -> bool:
+        """Z naučených pásem proloží přímku a navrhne nové body křivky (teploty vody)."""
+        cf = self.st["cfit"]
+        if self.st["pending"] or not self.curve_verified():
+            return False
+        if cf["t"] and now - datetime.fromisoformat(cf["t"]) < CURVE_REFIT:
+            return False
+        pts = self._pts(vals)
+        if pts is None:
+            return False
+        pairs = [(BAND_X[n], curve_line(pts, BAND_X[n]) + b["base"]) for n, b in self.st["curve"].items()
+                 if b["state"] == "found"]
+        # sklon se dá spolehlivě určit jen z pásem dost daleko od sebe (ne ze dvou sousedních)
+        if len(pairs) < 2 or max(x for x, _ in pairs) - min(x for x, _ in pairs) < 8:
+            return False
+        sig = sorted((n, b["base"]) for n, b in self.st["curve"].items() if b["state"] == "found")
+        if cf.get("sig") == [list(x) for x in sig]:
+            return False                                 # od minula se nic nového nenaučilo
+        cf["sig"] = [list(x) for x in sig]
+        xm = sum(x for x, _ in pairs) / len(pairs)
+        ym = sum(y for _, y in pairs) / len(pairs)
+        cov = sum((x - xm) * (y - ym) for x, y in pairs)
+        var = sum((x - xm) ** 2 for x, _ in pairs)
+        o_lo, cur_hi, o_hi, cur_lo = pts
+        # sklon = o kolik °C teplejší voda na 1 °C chladněji venku; měnit opatrně (pásma blízko sebe
+        # dávají nejistý sklon, extrapolace do mrazu by jinak mohla ujet)
+        cur_slope = (cur_hi - cur_lo) / (o_hi - o_lo)
+        fit = -cov / var
+        slope = max(0.15, min(0.8, cur_slope + max(-0.1, min(0.1, fit - cur_slope))))
+        lo_min = max(20, int(self.c(CONF_WATER_MIN)))
+        w_lo = int(round(ym - slope * (o_hi - xm)))
+        w_hi = int(round(ym + slope * (xm - o_lo)))
+        w_lo = max(lo_min, int(round(cur_lo)) - 2, min(int(round(cur_lo)) + 2, w_lo))
+        w_hi = min(50, int(round(cur_hi)) + 2, max(int(round(cur_hi)) - 2, w_lo + 1, w_hi))
+        cf["t"] = now.isoformat()
+        if w_hi == round(pts[1]) and w_lo == round(pts[3]):
+            return False
+        self._propose(now, "curve_fit", f"Upravit ekvitermní křivku: voda {pts[1]:.0f}/{pts[3]:.0f} → {w_hi}/{w_lo} °C",
+                      f"Proloženo {len(pairs)} naučenými pásmy venkovní teploty (sklon {slope:.2f} °C vody na 1 °C venku). "
+                      f"Body venkovní teploty {o_lo:.0f} a {o_hi:.0f} °C zůstávají, korekce pásem se přepočte, takže "
+                      "v naučených pásmech zůstane teplota vody stejná a nenaučená pásma začnou z lepšího odhadu.",
+                      {"w_hi": w_hi, "w_lo": w_lo, "old": list(pts), "slope": round(slope, 2)})
+        return True
+
+    # ------------------------------------------------------------ pauzy čerpadla podlahy
+    def _pump_wanted(self, now: datetime) -> bool:
+        lev = self.st["levers"]["pump"]["status"]
+        if lev == "testing" and self.exp_arm(now) != "test" or lev not in ("testing", "accepted"):
+            return False
+        return not (self.safe(now) or self.write_limited(now))
+
+    def _pump_step(self, now: datetime, vals: dict) -> bool | None:
+        """Vrátí požadovaný stav vypínače Topení (None = nesahat)."""
+        p = self.st["pump"]
+        pump, h, sp, heat = vals.get("pump"), vals.get("house"), vals.get("setpoint"), vals.get("heat")
+        prev, p["prev"] = p["prev"], pump
+        if heat is None:
+            return None
+        # po zapnutí topení musí čerpadlo naběhnout, když je v domě chladněji
+        if p["resume"]:
+            if pump:
+                p["resume"], p["fails"] = None, 0
+            elif now - datetime.fromisoformat(p["resume"]) > PUMP_RESUME_WAIT:
+                p["resume"] = None
+                if h is not None and sp is not None and h < sp:
+                    p["fails"] += 1
+                    if p["fails"] >= 2:
+                        self.st["levers"]["pump"]["status"] = "broken"
+                        if self.st["exp"] and self.st["exp"]["lever"] == "pump":
+                            self._next_phase(now)
+                        self.log(now, "Po zapnutí Topení čerpadlo podlahy nenaběhlo → pauzy čerpadla nepoužívám", "safety")
+        wanted = self._pump_wanted(now)
+        if p["pause"]:
+            start = datetime.fromisoformat(p["pause"])
+            cold = h is not None and sp is not None and h <= sp - PUMP_DROP + 1e-6
+            if not wanted or h is None or sp is None or cold or now - start >= PUMP_PAUSE_MAX:
+                p["pause"] = None
+                p["resume"] = now.isoformat() if cold else None
+                return True
+            return False
+        if p["owned"]:
+            if heat:
+                p["owned"] = False
+                return None
+            return True
+        if wanted and heat and prev and pump is False and h is not None and sp is not None and h >= sp - 0.05:
+            p.update(pause=now.isoformat(), owned=True, n=p["n"] + 1)
+            return False
+        return None
 
     # ------------------------------------------------------------ požadované hodnoty
     def _cap_wanted(self, now: datetime, out24: float | None, ignore_safe: bool = False) -> bool:
@@ -595,6 +803,11 @@ class Optimizer:
         heating = p is not None and p > ON_PCT and not vals.get("dhw")
         kor = base + (h if heating else -h) if h else base
         d: dict[str, Any] = {"korekce": max(-10, min(10, kor)), "night": cap}
+        if self.st["cfit"]["pts"]:
+            d["w_hi"], d["w_lo"] = (float(x) for x in self.st["cfit"]["pts"])
+        heat = self._pump_step(now, vals)
+        if heat is not None:
+            d["heat"] = heat
         times = self._night_times(now, cap, vals)
         if times:
             d["night_from"], d["night_to"] = times

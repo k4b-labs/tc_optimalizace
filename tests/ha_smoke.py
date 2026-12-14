@@ -27,6 +27,8 @@ STATES = {
     "number.tc_topeni_uspora_teplota": "22.5", "sensor.tc_ekv_voda_vypocet": "31", "sensor.tc_tuv_teplota": "44.7",
     "binary_sensor.tc_nocni_rezim_aktivni": "off", "number.tc_ekv_korekce": "0.0", "switch.tc_nocni_rezim": "off",
     "select.tc_nocni_rezim_od": "22:00", "select.tc_nocni_rezim_do": "07:00",
+    "number.tc_ekv_voda_horni": "39.0", "number.tc_ekv_voda_spodni": "26.0",
+    "number.tc_ekv_venkovni_spodni": "-20.0", "number.tc_ekv_venkovni_horni": "17.0", "switch.tc_topeni": "on",
 }
 TIMES = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 30)]
 calls: list = []
@@ -123,6 +125,7 @@ async def main() -> None:
     await hass.async_block_till_done(wait_background_tasks=True)
     print("stav:", hass.states.get("sensor.tc_optimalizace_stav").state)
     assert rt.opt.st["originals"]["korekce"] == 0.0 and rt.opt.st["originals"]["night_from"] == "22:00"
+    assert rt.opt.st["originals"]["w_hi"] == 39.0 and rt.opt.st["originals"]["w_lo"] == 26.0, rt.opt.st["originals"]
 
     # integrace načetla platformu select, ta registruje vlastní select.select_option: vrátit náhradu
     hass.services.async_register("select", "select_option", sel)
@@ -132,15 +135,25 @@ async def main() -> None:
     rt.opt.st["levers"]["hyst"]["status"] = "accepted"
     rt.opt.st["levers"]["cap"]["status"] = "accepted"
     rt.opt.st["cap_min_out"] = -5.0
+    rt.opt.st["cfit"]["pts"] = [37, 25]                     # jako by se křivka už proložila
+    rt.opt.st["levers"]["pump"]["status"] = "accepted"
+    hass.states.async_set("binary_sensor.tc_topeni_okruh_1_aktivni", "on")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    hass.states.async_set("binary_sensor.tc_topeni_okruh_1_aktivni", "off")  # čerpadlo se zastavilo, dům na 22,5
+    await hass.async_block_till_done(wait_background_tasks=True)
     hass.states.async_set("sensor.tc_vykon", "80")
     await hass.async_block_till_done(wait_background_tasks=True)
     await asyncio.sleep(0.1)
     await hass.async_block_till_done(wait_background_tasks=True)
     print("zápisy:", [c for c in calls if c[0] != "static"])
-    assert ("number", "number.tc_ekv_korekce", 2.0) in calls, calls
+    assert any(c[:2] == ("number", "number.tc_ekv_korekce") and abs(c[2]) == 2.0 for c in calls), calls
     assert ("switch", "switch.tc_nocni_rezim", True) in calls, calls
     assert ("select", "select.tc_nocni_rezim_od", "00:00") in calls, calls
     assert ("select", "select.tc_nocni_rezim_do", "23:30") in calls, calls
+    assert ("number", "number.tc_ekv_voda_horni", 37.0) in calls, calls
+    assert ("number", "number.tc_ekv_voda_spodni", 25.0) in calls, calls
+    assert ("switch", "switch.tc_topeni", False) in calls, calls          # pauza čerpadla
+    assert rt.opt.st["pump"]["owned"]
     hass.states.async_set("binary_sensor.tc_nocni_rezim_aktivni", "on")
 
     # --- obnovit původní nastavení
@@ -149,20 +162,27 @@ async def main() -> None:
         rt._tick(dt_util.utcnow() + timedelta(minutes=5))
         await hass.async_block_till_done(wait_background_tasks=True)
         await asyncio.sleep(0.05)
-    for k in ("number.tc_ekv_korekce", "switch.tc_nocni_rezim", "select.tc_nocni_rezim_od", "select.tc_nocni_rezim_do"):
+    for k in ("number.tc_ekv_korekce", "switch.tc_nocni_rezim", "select.tc_nocni_rezim_od", "select.tc_nocni_rezim_do",
+              "number.tc_ekv_voda_horni", "number.tc_ekv_voda_spodni", "switch.tc_topeni"):
         print("  po obnovení", k, "=", hass.states.get(k).state)
     assert hass.states.get("switch.tc_nocni_rezim").state == "off"
     assert hass.states.get("select.tc_nocni_rezim_od").state == "22:00"
     assert hass.states.get("select.tc_nocni_rezim_do").state == "07:00"
+    assert float(hass.states.get("number.tc_ekv_voda_horni").state) == 39.0
+    assert float(hass.states.get("number.tc_ekv_voda_spodni").state) == 26.0
+    assert hass.states.get("switch.tc_topeni").state == "on", "Topení se musí zapnout zpět"
     assert rt.opt.mode == "measure"
 
     # --- odebrání integrace: znovu nastavit „cizí“ hodnoty a ověřit, že se vrátí původní
     hass.states.async_set("number.tc_ekv_korekce", "3.0")
+    rt.opt.st["pump"].update(owned=True, pause=dt_util.utcnow().isoformat())
+    hass.states.async_set("switch.tc_topeni", "off")
     assert (await hass.config_entries.async_remove(entry.entry_id))["require_restart"] is False
     await hass.async_block_till_done(wait_background_tasks=True)
     print("po odebrání korekce =", hass.states.get("number.tc_ekv_korekce").state,
           "· entit integrace:", sum(1 for s in hass.states.async_all() if "optimalizace" in s.entity_id))
     assert float(hass.states.get("number.tc_ekv_korekce").state) == 0.0
+    assert hass.states.get("switch.tc_topeni").state == "on", "po odebrání musí být Topení zapnuté"
     assert not os.path.exists(os.path.join(cfg, ".storage", f"{DOMAIN}.{entry.entry_id}"))
     await hass.async_stop(force=True)
     print("HA ZKOUŠKA OK")

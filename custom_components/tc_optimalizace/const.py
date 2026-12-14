@@ -30,9 +30,14 @@ INPUTS: dict[str, str] = {
     "night": "switch.tc_nocni_rezim",
     "night_from": "select.tc_nocni_rezim_od",
     "night_to": "select.tc_nocni_rezim_do",
+    "w_hi": "number.tc_ekv_voda_horni",                          # křivka: voda při spodní venkovní
+    "w_lo": "number.tc_ekv_voda_spodni",                         # křivka: voda při horní venkovní
+    "o_lo": "number.tc_ekv_venkovni_spodni",                     # křivka: spodní venkovní teplota
+    "o_hi": "number.tc_ekv_venkovni_horni",                      # křivka: horní venkovní teplota
+    "heat": "switch.tc_topeni",                                  # topení zapnuto (test pauz čerpadla)
 }
 REQUIRED_INPUTS = ("power", "pump", "dhw", "tank", "house", "out", "setpoint", "korekce", "night")
-CONTROL_KEYS = ("korekce", "night", "night_from", "night_to")
+CONTROL_KEYS = ("korekce", "night", "night_from", "night_to", "w_hi", "w_lo")
 CONF_EL_POWER = "el_power"      # volitelně skutečný příkon TČ (W nebo kW)
 
 # --- režimy

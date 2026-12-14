@@ -29,6 +29,7 @@ const ROWS = [
   ["Spotřeba topení na denostupeň", (s) => s?.e_per_dd, 3, "kWh/°Cd", true],
   ["Odhad COP topení", (s) => s?.cop_h, 2, "", false],
   ["Běh čerpadla podlahy", (s) => (s?.pump_duty == null ? null : s.pump_duty * 100), 0, "%", null],
+  ["Starty čerpadla podlahy za den", (s) => perDay(s, "pump_starts"), 0, "", true],
   ["Teplota v domě (průměr)", (s) => s?.house_mean, 2, "°C", null],
   ["Odchylka od požadované", (s) => s?.dev_mean, 2, "°C", null],
   ["Čas pod požadovanou teplotou", (s) => (s?.below_frac == null ? null : s.below_frac * 100), 1, "%", true],
@@ -267,11 +268,18 @@ class TcOptimalizacePanel extends HTMLElement {
 
   _curve(d) {
     const bands = Object.entries(d.curve || {});
-    const o = d.originals || {};
+    const o = d.originals || {}, v = d.values || {}, cf = d.cfit || {};
     const rows = bands.map(([name, b]) => `<tr${name === d.band ? ' style="font-weight:500"' : ""}><td>${esc(name)}${name === d.band ? " ← teď" : ""}</td><td>${b.base > 0 ? "+" : ""}${b.base} °C</td><td>${b.state === "found" ? "naladěno" : "snižuje se"}</td><td>${tm(b.since)}</td></tr>`).join("");
+    const ver = d.curve_verified == null ? `ověřuje se (${cf.n || 0} měření)` : d.curve_verified ? `ověřeno (${Math.round((cf.ok / cf.n) * 100)} % měření sedí)` : "NESEDÍ – body se nemění";
+    const pt = (lbl, cur, orig) => `<tr><td>${lbl}</td><td>${fmt(cur, 0)} °C</td><td>${fmt(orig, 0)} °C</td></tr>`;
+    const res = cf.result ? `<div class="muted" style="margin-top:6px">Poslední úprava ${tm(cf.result.t)}: sklon ${fmt(cf.result.slope, 2)} °C vody na 1 °C venku.</div>` : "";
     return `<div class="card"><h2>Teplota vody (ekvitermní křivka)</h2>
-      ${bands.length ? `<table><tr><th>Venkovní teplota (24 h)</th><th>Korekce</th><th>Stav</th><th>Od</th></tr>${rows}</table>` : `<div class="muted">Ladění začne po testech úprav.</div>`}
-      <div class="muted" style="margin-top:8px">Původní korekce: ${o.korekce ?? "—"} °C. Integrace snižuje teplotu vody po 1 °C, dokud dům drží požadovanou teplotu, a při chladnu ji vrátí. Ekvitermní body (horní/spodní teplota vody) zůstávají, mění se jen korekce podle pásma venkovní teploty.</div></div>`;
+      <table><tr><th>Bod křivky</th><th>Teď</th><th>Původně</th></tr>
+        ${pt(`Voda při ${fmt(v.o_lo, 0)} °C venku (horní)`, v.w_hi, o.w_hi)}${pt(`Voda při ${fmt(v.o_hi, 0)} °C venku (spodní)`, v.w_lo, o.w_lo)}
+        <tr><td>Korekce</td><td>${fmt(v.korekce, 0)} °C</td><td>${fmt(o.korekce, 0)} °C</td></tr></table>
+      <div class="muted" style="margin:6px 0">Výpočet PLC (přímka mezi body): ${ver}</div>${res}
+      ${bands.length ? `<table><tr><th>Venkovní teplota (24 h)</th><th>Korekce pásma</th><th>Stav</th><th>Od</th></tr>${rows}</table>` : `<div class="muted">Ladění pásem začne po testech úprav.</div>`}
+      <div class="muted" style="margin-top:8px">Postup: v každém pásmu venkovní teploty integrace snižuje teplotu vody po 1 °C, dokud dům drží požadovanou teplotu (při chladnu ji vrátí). Jakmile zná aspoň dvě pásma, proloží jimi přímku a přepíše body křivky (horní a spodní teplotu vody), takže sedí sklon i posun. Body venkovní teploty určují jen, kde přímka začíná a končí; stejnou přímku popíší i jiné hodnoty, proto zůstávají.</div></div>`;
   }
 
   _log(d) {

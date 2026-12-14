@@ -22,7 +22,12 @@
           "night_from": "Night mode from (controlled)",
           "night_to": "Night mode to (controlled)",
           "el_power": "Real heat pump power (optional meter)",
-          "mode": "Mode"
+          "mode": "Mode",
+          "w_hi": "Curve – upper water temperature (controlled)",
+          "w_lo": "Curve – lower water temperature (controlled)",
+          "o_lo": "Curve – lower outdoor temperature",
+          "o_hi": "Curve – upper outdoor temperature",
+          "heat": "Heating switch (pump pause test, controlled)"
         }
       }
     },
@@ -79,7 +84,12 @@
           "night_from": "Night mode from (controlled)",
           "night_to": "Night mode to (controlled)",
           "el_power": "Real heat pump power (optional meter)",
-          "mode": "Mode"
+          "mode": "Mode",
+          "w_hi": "Curve – upper water temperature (controlled)",
+          "w_lo": "Curve – lower water temperature (controlled)",
+          "o_lo": "Curve – lower outdoor temperature",
+          "o_hi": "Curve – upper outdoor temperature",
+          "heat": "Heating switch (pump pause test, controlled)"
         }
       }
     },

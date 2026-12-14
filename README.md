@@ -26,10 +26,22 @@ Vznikla pro TČ Mitsubishi PUHZ-SW100YHA s regulací Tecomat (Exinen Smart House
    Zjištění jsou v panelu. Sledování běží i v režimu Jen měřit, když noční režim zapnete ručně.
 4. **Otestuje širší hysterezi nádrže**: když TČ topí, zvedne korekci ekvitermy (+2 °C), když stojí,
    sníží ji (−2 °C). Nádrž tak kmitá ve větším rozsahu a TČ startuje méně často.
-5. **Ladí teplotu vody**: v každém pásmu venkovní teploty snižuje korekci o 1 °C (jednou za 3 dny),
-   dokud dům drží teplotu. Když přestane, vrátí 1 °C zpět a hodnotu si pamatuje. Pak dál hlídá.
+5. **Otestuje delší pauzy čerpadla podlahy**: když se čerpadlo zastaví a dům má požadovanou teplotu,
+   vypne vypínač Topení (`switch.tc_topeni`). Zapne ho, až dům klesne o 0,1 °C, nejpozději po 60 minutách.
+   Test porovná dny s pauzami a bez nich: starty čerpadla, starty TČ, spotřebu a teplotu v domě. Pokud po
+   zapnutí čerpadlo nenaběhne, test skončí. Při přepnutí do Jen měřit, obnovení, vypnutí nebo odebrání
+   integrace se Topení hned zapne. Vypínačem, který jste vypnuli sami (např. v létě), integrace nehýbe.
+6. **Ladí celou ekvitermní křivku**: v každém pásmu venkovní teploty snižuje teplotu vody o 1 °C
+   (jednou za 3 dny), dokud dům drží teplotu. Když přestane, vrátí 1 °C zpět a hodnotu si pamatuje.
+   Jakmile zná aspoň dvě pásma, proloží jimi přímku a přepíše body křivky, tedy horní a spodní teplotu
+   vody. Sedí pak sklon i posun a pásma, která ještě nezažila, začnou z lepšího odhadu. Předtím si ověří,
+   že PLC opravdu počítá teplotu vody jako přímku mezi body. Body venkovní teploty nemění: určují jen,
+   kde přímka začíná a končí, a stejnou přímku popíšou i s jinými hodnotami.
 
-Úprava, která nepomůže, se nepoužívá.
+Nižší teplota vody znamená lepší COP. Čerpadlo podlahy přitom běží déle v kuse a spíná méně často,
+protože místnost dohřívá pomalu chladnější vodou. Ladění křivky tedy snižuje i spínání podlahy.
+
+Úprava, která nepomůže, se nepoužívá. Odebrání integrace vrátí i původní body křivky.
 
 ## Režimy
 

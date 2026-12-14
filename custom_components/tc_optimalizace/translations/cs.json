@@ -22,7 +22,12 @@
           "night_from": "Noční režim od (ovládá se)",
           "night_to": "Noční režim do (ovládá se)",
           "el_power": "Skutečný příkon TČ (volitelné, měřák)",
-          "mode": "Režim"
+          "mode": "Režim",
+          "w_hi": "Ekviterm – horní teplota vody (ovládá se)",
+          "w_lo": "Ekviterm – spodní teplota vody (ovládá se)",
+          "o_lo": "Ekviterm – spodní venkovní teplota",
+          "o_hi": "Ekviterm – horní venkovní teplota",
+          "heat": "Topení – vypínač (test pauz čerpadla, ovládá se)"
         }
       }
     },
@@ -79,7 +84,12 @@
           "night_from": "Noční režim od (ovládá se)",
           "night_to": "Noční režim do (ovládá se)",
           "el_power": "Skutečný příkon TČ (volitelné, měřák)",
-          "mode": "Režim"
+          "mode": "Režim",
+          "w_hi": "Ekviterm – horní teplota vody (ovládá se)",
+          "w_lo": "Ekviterm – spodní teplota vody (ovládá se)",
+          "o_lo": "Ekviterm – spodní venkovní teplota",
+          "o_hi": "Ekviterm – horní venkovní teplota",
+          "heat": "Topení – vypínač (test pauz čerpadla, ovládá se)"
         }
       }
     },

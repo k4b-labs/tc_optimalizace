@@ -96,7 +96,7 @@ class Runtime:
             key = rev.get(event.data["entity_id"])
             if key:
                 self.tracker.set(dt_util.utcnow(), key, parse_state(event.data.get("new_state")))
-                if key in ("power", "dhw") and self.desired is not None:
+                if key in ("power", "dhw", "pump") and self.desired is not None:
                     self._tick(dt_util.utcnow())          # hystereze: reagovat hned na start / stop
 
         self.unsubs.append(async_track_state_change_event(self.hass, list(self.ents.values()), _changed))
@@ -110,7 +110,19 @@ class Runtime:
         for u in self.unsubs:
             u()
         self.unsubs.clear()
+        await self.release_heating()
         await self.async_save()
+
+    async def release_heating(self) -> None:
+        """Topení vypnuté kvůli pauze čerpadla se při zastavení integrace hned zapne zpět."""
+        p = self.opt.st["pump"]
+        if not p["owned"] or "heat" not in self.ents:
+            return
+        try:
+            await asyncio.wait_for(self._call(self.ents["heat"], True), WRITE_TIMEOUT)
+            p.update(owned=False, pause=None)
+        except Exception as err:
+            _LOGGER.warning("TČ Optimalizace: zapnutí Topení při zastavení selhalo: %s", err)
 
     async def async_save(self) -> None:
         self.tracker.prune(dt_util.utcnow())
@@ -142,7 +154,7 @@ class Runtime:
             if key not in self.ents:
                 continue
             have = vals.get(key)
-            if key == "korekce":
+            if key in ("korekce", "w_hi", "w_lo"):
                 same = have is not None and abs(have - want) < 0.5
             else:
                 same = have == want
@@ -288,6 +300,8 @@ class Runtime:
             "band": band_of(tr.out_avg(now)), "entities": self.ents, "settings": self.cfg,
             "has_real_power": "el_power" in self.ents,
             "night": {k: v for k, v in self.opt._night().items() if k != "obs"},
+            "cfit": self.opt.st["cfit"], "curve_verified": self.opt.curve_verified(),
+            "pump": self.opt.st["pump"],
             "night_findings": night_obs.findings(self.opt._night()),
             "night_events": (self.opt._night().get("obs", {}).get("events") or [])[-12:][::-1],
         }
@@ -297,10 +311,13 @@ async def async_restore_on_remove(hass: HomeAssistant, entry: ConfigEntry) -> No
     """Při odebrání integrace vrátí původní nastavení TČ a smaže uložená data."""
     store = store_for(hass, entry.entry_id)
     data = await store.async_load() or {}
-    orig = ((data.get("opt") or {}).get("st") or {}).get("originals")
+    st = (data.get("opt") or {}).get("st") or {}
+    orig = st.get("originals")
+    ents = entity_map(entry)
+    if (st.get("pump") or {}).get("owned") and ents.get("heat"):
+        orig = {**(orig or {}), "heat": True}
     if orig:
-        ents = entity_map(entry)
-        for key in CONTROL_KEYS:
+        for key in (*CONTROL_KEYS, "heat"):
             want = orig.get(key)
             eid = ents.get(key)
             if want is None or not eid:

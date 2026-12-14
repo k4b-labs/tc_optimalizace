@@ -36,10 +36,10 @@ DT = 60.0
 class House:
     """Dům + podlaha + nádrž + TČ řízené jako PLC (zapne pod cílem −4 K, vypne nad +2 K)."""
 
-    def __init__(self, ua=0.17, cold=0.0, night_sem="window", night_delay=0, night_off="switch") -> None:
+    def __init__(self, ua=0.17, cold=0.0, swing=3.5, night_sem="window", night_delay=0, night_off="switch") -> None:
         self.night_sem, self.night_delay, self.night_off = night_sem, night_delay, night_off
         self.n_active, self.n_arm, self.prev_min = False, None, None
-        self.ua, self.cold = ua, cold
+        self.ua, self.cold, self.swing = ua, cold, swing
         self.th, self.tf, self.tt = 22.5, 26.0, 30.0
         self.on = False
         self.on_s = 0
@@ -53,14 +53,18 @@ class House:
         self.night = False
         self.night_from, self.night_to = "22:00", "06:00"
         self.setpoint = 22.5
+        self.w_hi, self.w_lo, self.o_lo, self.o_hi = 39.0, 26.0, -20.0, 17.0
+        self.heat = True
+        self.pump_on_t = 0
 
     def tout(self, t: datetime) -> float:
         h = t.astimezone(TZ).hour + t.minute / 60
         day = (t - START).total_seconds() / 86400
-        return self.cold + 1.0 + 3.0 * math.sin(2 * math.pi * (h - 9) / 24) + 3.5 * math.sin(2 * math.pi * day / 11)
+        return self.cold + 1.0 + 3.0 * math.sin(2 * math.pi * (h - 9) / 24) + self.swing * math.sin(2 * math.pi * day / 11)
 
     def target(self, to: float) -> float:
-        base = 39 + (26 - 39) * (min(17, max(-20, to)) + 20) / 37
+        o = min(self.o_hi, max(self.o_lo, to))
+        base = self.w_hi + (self.w_lo - self.w_hi) * (o - self.o_lo) / (self.o_hi - self.o_lo)
         return round(base + self.korekce)
 
     def _night_update(self, t: datetime) -> None:
@@ -117,15 +121,21 @@ class House:
         self.low_s = self.low_s + DT if self.tt < tg - 8 else 0
         self.biv = self.low_s > 1800 or (self.biv and self.tt < tg)
         q += 3.0 if self.biv and not self.dhw else 0.0
-        # čerpadlo podlahy: pod požadovanou běží, na požadované se protáčí každých 10 min
+        # čerpadlo podlahy (jako skutečné PLC): pod požadovanou běží, nad ní stojí,
+        # na požadované běží ~26 min a 3 min stojí; vypínač Topení ho vypne úplně
         ths = round(self.th, 1)
         self.pump_t += DT
-        if ths < self.setpoint:
+        was = self.pump
+        if not self.heat:
+            self.pump = False
+        elif ths < self.setpoint:
             self.pump = True
         elif ths > self.setpoint:
             self.pump = False
         else:
-            self.pump = (self.pump_t % 600) < 120
+            self.pump = (self.pump_t % 1740) < 1560
+        if self.pump and not was:
+            self.pump_on_t += 1
         qf = 0.9 * (self.tt - self.tf) if self.pump else 0.0
         sun = max(0.0, 0.8 * math.sin(math.pi * (lt.hour + lt.minute / 60 - 8) / 8)) if 8 <= lt.hour < 16 else 0.0
         self.tt += (q - qf) * DT / 3600 / 0.08   # efektivní objem nádrže (čidlo nahoře, vrstvení)
@@ -140,13 +150,14 @@ class House:
             "setpoint": self.setpoint, "target": float(self.target(to)), "dhw_temp": 45.0,
             "night_active": self.night_active(t), "korekce": float(self.korekce), "night": self.night,
             "night_from": self.night_from, "night_to": self.night_to,
+            "w_hi": self.w_hi, "w_lo": self.w_lo, "o_lo": self.o_lo, "o_hi": self.o_hi, "heat": self.heat,
         }
 
     def apply(self, d: dict) -> int:
         n = 0
         if d.get("korekce") is not None and d["korekce"] != self.korekce:
             self.korekce, n = int(d["korekce"]), n + 1
-        for k in ("night", "night_from", "night_to"):
+        for k in ("night", "night_from", "night_to", "w_hi", "w_lo", "heat"):
             if k in d and d[k] is not None and getattr(self, k) != d[k]:
                 setattr(self, k, d[k])
                 n += 1
@@ -218,8 +229,8 @@ def main() -> None:
     assert s["starts_h"] > 20
 
     # 2) automaticky 60 dní, s uložením a načtením stavu uprostřed
-    opt, tr, h, st = run(60, "auto", House(), reload_at=17)
-    print("[2] Automaticky 60 dní – záznam:")
+    opt, tr, h, st = run(90, "auto", House(), reload_at=17)
+    print("[2] Automaticky 90 dní – záznam:")
     for e in opt.st["log"]:
         print(f"    {e['t'][:16]} [{e['kind']}] {e['msg']}")
     day_table(tr)
@@ -227,12 +238,19 @@ def main() -> None:
     print("    páky:", {k: v["status"] for k, v in lev.items()}, " křivka:", opt.st["curve"], " zápisů:", st["writes"])
     assert lev["cap"]["status"] in ("accepted", "rejected"), lev["cap"]
     assert lev["hyst"]["status"] in ("accepted", "rejected"), lev["hyst"]
+    assert lev["pump"]["status"] in ("accepted", "rejected", "not_needed"), lev["pump"]
+    print("    čerpadlo:", lev["pump"].get("result", {}) and lev["pump"]["result"].get("reason"), " pauz:", opt.st["pump"]["n"])
+    print("    křivka PLC ověřena:", opt.curve_verified(), " proložení:", opt.st["cfit"]["result"],
+          f" body teď {h.w_hi:.0f}/{h.w_lo:.0f}, korekce {h.korekce}")
+    assert opt.curve_verified(), opt.st["cfit"]
+    assert h.heat or opt.st["pump"]["pause"], "topení nesmí zůstat vypnuté"
     assert opt.st["phase"] == "curve"
     assert opt.st["curve"], "ladění křivky mělo začít"
     days = list(tr.day_buckets().items())
     first = summarize(days[1][1])
-    lastw = summarize(tr.window(START + timedelta(days=53), START + timedelta(days=60)))
-    print(f"    starty topení / den: začátek {first['starts_h']}, posledních 7 dní {lastw['starts_h'] / 7:.1f}")
+    lastw = summarize(tr.window(START + timedelta(days=83), START + timedelta(days=90)))
+    print(f"    starty topení / den: začátek {first['starts_h']}, posledních 7 dní {lastw['starts_h'] / 7:.1f}; "
+          f"čerpadlo: začátek {first['pump_starts']}, posledních 7 dní {lastw['pump_starts'] / 7:.1f}")
     assert lastw["below_frac"] < 0.1, "dům má držet teplotu"
 
     # 3) režim Navrhovat: bez schválení se nic neprovede, jen návrh
@@ -248,6 +266,7 @@ def main() -> None:
     opt, tr, h, st = run(22, "auto", House(), on_day=flip)
     assert opt.mode == "measure" and not opt.st["restore"], opt.st["restore"]
     assert h.korekce == 0 and h.night is False and h.night_from == "22:00" and h.night_to == "06:00", vars(h)
+    assert h.w_hi == 39 and h.w_lo == 26 and h.heat, vars(h)
     print("[4] Obnovit původní: korekce 0, noční režim vypnut, časy 22:00–06:00 vráceny  OK")
 
     # 5) mráz: omezení výkonu nesmí zapnout elektrokotel natrvalo / pojistka
@@ -261,6 +280,23 @@ def main() -> None:
     assert opt.st["levers"]["hyst"]["status"] != "untested", "hystereze se má otestovat i v mrazu"
     lastw = summarize(tr.window(START + timedelta(days=33), START + timedelta(days=40)))
     print(f"    posledních 7 dní: pod požadovanou {lastw['below_frac'] * 100:.1f} % času, elektrokotel {lastw['biv_h_min']:.0f} min")
+    # 7) proměnlivé počasí (−7 až +9 °C): proložení celé křivky, opatrně a bez ujetí
+    seen = {"hi": [], "lo": []}
+    def watch(day, opt, house, t):
+        seen["hi"].append(house.w_hi)
+        seen["lo"].append(house.w_lo)
+    opt, tr, h, st = run(100, "auto", House(swing=8.0), on_day=watch)
+    fits = [e["msg"] for e in opt.st["log"] if "Ekvitermní křivka" in e["msg"]]
+    print(f"[7] Proměnlivé počasí: pásma {({k: (v['base'], v['state']) for k, v in opt.st['curve'].items()})}")
+    for m in fits:
+        print("     -", m)
+    lastw = summarize(tr.window(START + timedelta(days=93), START + timedelta(days=100)))
+    print(f"    body teď {h.w_hi:.0f}/{h.w_lo:.0f} (rozsah horní {min(seen['hi']):.0f}–{max(seen['hi']):.0f}), korekce {h.korekce}, "
+          f"pod požadovanou {lastw['below_frac'] * 100:.1f} % času")
+    assert fits, "křivka se měla proložit"
+    assert max(seen["hi"]) <= 45 and min(seen["lo"]) >= 24, seen
+    assert len(fits) <= 6, "křivka se nemá přepisovat pořád dokola"
+    assert lastw["below_frac"] < 0.1
     # 6) noční režim: integrace sama zjistí, jak se spouští a čím končí
     from tco.night import findings
     for sem, delay, off, expect in (("window", 0, "switch", "window"), ("edge", 15, "switch", "edge"),
