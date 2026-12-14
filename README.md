@@ -53,7 +53,7 @@ Vznikla pro TČ Mitsubishi PUHZ-SW100YHA s regulací Tecomat (Exinen Smart House
 Nižší teplota vody znamená lepší COP. Čerpadlo podlahy přitom běží déle v kuse a spíná méně často,
 protože místnost dohřívá pomalu chladnější vodou. Ladění křivky tedy snižuje i spínání podlahy.
 
-Úprava se nechá, jen když pomůže a v domě přitom není znatelně chladněji: průměr nejvýš o 0,15 °C níž
+Úprava se nechá, jen když pomůže a v domě přitom není znatelně chladněji: průměr nejvýš o 0,1 °C níž
 a čas pod požadovanou teplotou se smí prodloužit nejvýš o 3 %. Odebrání integrace vrátí i původní body křivky
 a teplotu pro letní režim.
 

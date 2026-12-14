@@ -46,9 +46,9 @@ CURVE_REFIT = timedelta(days=7)
 SUMMER_REFIT = timedelta(days=14)
 SUMMER_MIN = 12.0                      # letní režim nikdy pod 12 °C
 SUMMER_GUARD = timedelta(hours=2)
-# úprava se přijme, jen když v domě není znatelně chladněji: průměr nejvýš o 0,15 °C níž, čas pod
+# úprava se přijme, jen když v domě není znatelně chladněji: průměr nejvýš o 0,1 °C níž, čas pod
 # požadovanou (o víc než 0,25 °C) nejvýš o 3 % delší než ve dnech bez úpravy
-COMFORT_DEV = 0.15
+COMFORT_DEV = 0.10
 COMFORT_BELOW = 0.03
 # typická venkovní teplota (průměr 24 h) v pásmu – pro proložení křivky
 BAND_X = {n: (hi - 3 if lo < -50 else lo + 3 if hi > 50 else (lo + hi) / 2) for lo, hi, n in BANDS}
