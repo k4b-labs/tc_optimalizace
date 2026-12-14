@@ -7,7 +7,7 @@ import logging
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
@@ -101,15 +101,31 @@ class Runtime:
                     self._tick(dt_util.utcnow())          # hystereze: reagovat hned na start / stop
 
         self.unsubs.append(async_track_state_change_event(self.hass, list(self.ents.values()), _changed))
-        self.unsubs.append(async_track_time_interval(self.hass, lambda now: self._tick(dt_util.utcnow()),
-                                                     timedelta(seconds=TICK_SECONDS)))
-        self.unsubs.append(async_track_time_interval(self.hass, lambda now: self.hass.async_create_task(self.async_save()),
-                                                     timedelta(seconds=SAVE_SECONDS)))
+        # pozor: obsluha časovače musí být @callback, jinak ji HA spustí v jiném vlákně
+        @callback
+        def _every_tick(_now: datetime) -> None:
+            self._tick(dt_util.utcnow())
+
+        @callback
+        def _every_save(_now: datetime) -> None:
+            self.schedule_save()
+
+        @callback
+        def _on_stop(_event: Event) -> None:
+            self.schedule_save()                 # Store zapíše při ukončení HA (final write)
+
+        self.unsubs.append(async_track_time_interval(self.hass, _every_tick, timedelta(seconds=TICK_SECONDS)))
+        self.unsubs.append(async_track_time_interval(self.hass, _every_save, timedelta(seconds=SAVE_SECONDS)))
+        self.unsubs.append(self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _on_stop))
         self._tick(now)
+        self.schedule_save()
 
     async def async_stop(self) -> None:
         for u in self.unsubs:
-            u()
+            try:
+                u()
+            except ValueError:                   # posluchač ukončení HA už proběhl
+                pass
         self.unsubs.clear()
         await self.release_heating()
         await self.async_save()
@@ -125,9 +141,16 @@ class Runtime:
         except Exception as err:
             _LOGGER.warning("TČ Optimalizace: zapnutí Topení při zastavení selhalo: %s", err)
 
-    async def async_save(self) -> None:
+    def _data(self) -> dict:
         self.tracker.prune(dt_util.utcnow())
-        await self.store.async_save({"tracker": self.tracker.to_dict(), "opt": self.opt.to_dict()})
+        return {"tracker": self.tracker.to_dict(), "opt": self.opt.to_dict()}
+
+    @callback
+    def schedule_save(self) -> None:
+        self.store.async_delay_save(self._data, 1)
+
+    async def async_save(self) -> None:
+        await self.store.async_save(self._data())
 
     # ------------------------------------------------------------ hodnoty
     def values(self) -> dict[str, Any]:

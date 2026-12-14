@@ -87,7 +87,18 @@ async def main() -> None:
     hass.services.async_register("switch", "turn_off", sw_off)
     hass.services.async_register("select", "select_option", sel)
 
-    # --- průvodce přidáním
+    # --- průvodce přidáním (časovače zrychlené, aby se ověřil skutečný běh a uložení)
+    import custom_components.tc_optimalizace.runtime as rtmod  # noqa: E402
+    rtmod.TICK_SECONDS, rtmod.SAVE_SECONDS = 1, 2
+    import threading
+    ticks = {"n": 0, "bad": 0}
+    orig_tick = rtmod.Runtime._tick
+    def counted(self, now):
+        ticks["n"] += 1
+        if threading.current_thread() is not threading.main_thread():
+            ticks["bad"] += 1
+        return orig_tick(self, now)
+    rtmod.Runtime._tick = counted
     assert await async_setup_component(hass, DOMAIN, {})
     r = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
     assert r["type"] == "form", r
@@ -105,6 +116,31 @@ async def main() -> None:
     for e in ents:
         print("  ", e, "=", hass.states.get(e).state)
     assert hass.states.get("select.tc_optimalizace_rezim").state == "measure"
+
+    # --- skutečný běh: minutový krok v hlavním vlákně a uložení dat na disk
+    n0 = ticks["n"]
+    await asyncio.sleep(4.5)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    print("kroků za 4,5 s:", ticks["n"] - n0, "· mimo hlavní vlákno:", ticks["bad"])
+    assert ticks["n"] - n0 >= 3 and ticks["bad"] == 0, ticks
+    import json as _json
+    sp = os.path.join(cfg, ".storage", f"{DOMAIN}.{entry.entry_id}")
+    for _ in range(30):
+        if os.path.exists(sp):
+            break
+        await asyncio.sleep(0.2)
+    assert os.path.exists(sp), "data se neuložila na disk"
+    saved = _json.load(open(sp, encoding="utf-8"))["data"]
+    assert saved["tracker"]["cur"] is not None and saved["opt"]["st"]["baseline_start"], saved.keys()
+    print("uloženo na disk:", os.path.getsize(sp), "B")
+    # --- znovunačtení (jako restart): naměřená data a stav zůstanou
+    bs = entry.runtime_data.opt.st["baseline_start"]
+    secs = sum(b["s"] for b in entry.runtime_data.tracker.hours.values())
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    rt2 = entry.runtime_data
+    print("po znovunačtení: začátek měření", rt2.opt.st["baseline_start"] == bs, "· naměřeno s", round(secs), "→", round(sum(b["s"] for b in rt2.tracker.hours.values())))
+    assert rt2.opt.st["baseline_start"] == bs and sum(b["s"] for b in rt2.tracker.hours.values()) >= secs > 0
 
     # --- simulovaný provoz: kompresor běží / stojí
     rt = entry.runtime_data

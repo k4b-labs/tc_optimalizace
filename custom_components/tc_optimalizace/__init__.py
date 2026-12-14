@@ -21,7 +21,7 @@ from .runtime import Runtime, async_restore_on_remove
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = ["sensor", "select", "button"]
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
