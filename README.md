@@ -1,4 +1,131 @@
+<p align="center">
+  Do you like my work? I'll be glad for any support. ❤️<br>
+  <a href="https://github.com/sponsors/k4b-labs"><img src="https://img.shields.io/badge/Sponsor_on-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub Sponsors"></a>
+</p>
+
+# Heat Pump Optimization (TČ Optimalizace)
+
+*[Česky ↓](#cesky)*
+
+A Home Assistant integration that monitors a heat pump (TČ), tries out changes to its settings on its own
+and evaluates whether they helped. The goal: fewer heat pump starts, lower consumption and the same temperature in the house.
+
+It was built for a Mitsubishi PUHZ-SW100YHA heat pump with a Tecomat controller (Exinen Smart House TZB), a 200 l buffer tank
+and underfloor heating without a mixing valve. It reads its data from the [Teco WEB](https://github.com/k4b-labs/teco_web) integration.
+
+## What it does
+
+1. **Measures.** It counts heat pump starts (heating and domestic hot water (DHW) separately), run lengths, underfloor pump runtime, house temperature,
+   buffer tank swings and electric boiler runtime, and estimates electricity consumption. Results are converted to heating degree days,
+   so days with different weather can be compared.
+2. **Measures the baseline** (4 days, changes nothing).
+3. **Tests power limiting**: it turns on the heat pump's night mode (max 50 % power) so the heat pump runs longer and starts
+   less often. It alternates days with the test and days without it, then compares the two kinds of days. It only limits power above
+   a certain outdoor temperature. It shifts that threshold when the limited power is not enough.
+   **The integration works out on its own how the night mode behaves.** First it sets the times 00:00–23:30 and waits to see
+   whether it starts. If not, it tries triggering it at the moment of the start time (FROM): it moves the FROM time to the nearest half hour.
+   If it does not start that way either, power limiting is not used. It keeps observing:
+   - how long the mode takes to start and how it ends: by turning off the switch, or only at the end time (TO) (when the switch
+     is not enough, it ends it by moving the TO time),
+   - what percentage the compressor actually runs at in night mode,
+   - whether switching changes the calculated water temperature or the requested house temperature.
+
+   The findings are shown in the panel. Monitoring also runs in Measure only mode when you turn night mode on manually.
+4. **Tests a wider buffer tank hysteresis**: while the heat pump is heating, it raises the weather-compensation (equithermal) offset (+2 °C), and when it is idle,
+   it lowers it (−2 °C). The tank then swings over a wider range and the heat pump starts less often.
+5. **Tests longer underfloor pump pauses**: when the pump stops and the house has the requested temperature,
+   it turns off the Heating switch (`switch.tc_topeni`). It turns it back on once the house drops by 0.1 °C, after 60 minutes at the latest.
+   The test compares days with and without pauses: pump starts, heat pump starts, consumption and house temperature. If the pump does not
+   start after the switch is turned back on, the test ends. When you switch to Measure only, restore, turn off or remove the
+   integration, Heating is turned on immediately. A switch you turned off yourself (e.g. in summer) is left alone by the integration.
+6. **Tunes the whole weather-compensation curve**: in each outdoor temperature band it lowers the water temperature by 1 °C
+   (once every 3 days) as long as the house holds its temperature. When it stops doing so, it puts the 1 °C back and remembers the value.
+   Once it knows at least two bands, it fits a straight line through them and rewrites the curve points, i.e. the upper and lower water
+   temperature. Both slope and offset are then right, and bands it has not experienced yet start from a better estimate. Beforehand it verifies
+   that the PLC really calculates the water temperature as a straight line between the points. It does not change the outdoor temperature points: they only define
+   where the line starts and ends, and the same line can be described with other values.
+   It changes the slope only when it knows bands at least 8 °C apart, by at most 0.1 per adjustment
+   and 2 °C per point.
+7. **Learns the summer mode temperature**: from daily data (heat used for heating against outdoor temperature) it estimates
+   above which outdoor temperature the house needs no heating. It lowers the summer mode threshold accordingly,
+   by at most 2 °C at a time, never below 12 °C or above the original value. When the house cools down in summer mode,
+   it raises the threshold itself.
+8. **Monitors DHW heating** (it only measures and evaluates, **it does not change the requested DHW temperature**). It records:
+   - how many times a day and when it heats, for how long and from what temperature to what temperature,
+   - short interruptions of heating, heating with the electric boiler and estimated consumption,
+   - cooling of the tank with and without circulation.
+
+   From this the panel shows what would help, for example how much heating during the warmest part of the day would save.
+
+A lower water temperature means a better COP. The underfloor pump also runs longer in one go and switches less often,
+because it heats the room slowly with cooler water. Curve tuning therefore also reduces underfloor switching.
+
+A change is kept only when it helps and the house does not get noticeably colder: the average at most 0.1 °C lower
+and the time below the requested temperature may grow by at most 3 %. Removing the integration also restores the original curve points
+and the summer mode temperature.
+
+## Modes
+
+- **Measure only:** changes nothing (the recommended start).
+- **Suggest:** savings changes and test starts wait for your approval (notification, panel or button).
+- **Automatic:** it does everything on its own.
+
+The safeguards work in both control modes without approval:
+
+- The house temperature is 0.5 °C below the requested one for 30 minutes: 6 h without tests and the water temperature in that band +1 °C.
+- The electric boiler switches on while power is limited: limiting is turned off for that day and the outdoor temperature threshold moves 2 °C higher.
+- The tank does not heat up within 2 h with limited power: limiting is turned off for that day.
+- Night mode does not activate after being turned on: power limiting is no longer used.
+- More than 120 writes to the PLC per day: hysteresis is not switched until midnight.
+
+## Installation
+
+Via HACS (Marketplace): ⋮ → Custom repositories → URL of this repository, type Integration → Download → restart HA.
+HACS only works with public repositories. While the repository is private, copy the folder
+`custom_components/tc_optimalizace` to `config/custom_components/` and restart HA.
+Then Settings → Devices & services → Add integration → **TČ Optimalizace**. Teco WEB entities with the prefix
+`tc_` are prefilled.
+
+A **TČ Optimalizace** panel appears in the sidebar with an overview, a "before changes vs. now" comparison,
+charts, test results and a change log.
+
+## Removal
+
+Removing the integration restores the original heat pump settings (offsets, night mode and its times) and deletes the entities,
+the panel and the stored data. Nothing is left behind anywhere else. The original settings can also be restored without removing the integration, using the
+**Restore original heat pump settings** button.
+
+## Power consumption
+
+Without a power meter, consumption is an estimate based on compressor output and the datasheet (A7/W35 11.2 kW COP 4.45; A2/W35 8.0 kW
+COP 3.62; A−7/W35 8.5 kW COP 2.89; max. input power 5.08 kW), accurate to about ±20–30 %. For comparing before and after a
+change the estimate is enough. With a power meter (the "Actual heat pump power" option), actual consumption is used.
+
+## Support the project
+
+The integration is free and open source. If you like my work and it saves you time, I'll be glad of support through GitHub Sponsors, one-time or monthly; GitHub takes no fee from donations by individuals. Once a month the integration reminds you about support with a notification; you can turn it off in the integration settings.
+
+<p align="center"><a href="https://github.com/sponsors/k4b-labs"><img src="https://img.shields.io/badge/Sponsor_on-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub Sponsors"></a></p>
+
+## Development
+
+- `py -3 tests/test_simulace.py`: a simulation of the house, tank and heat pump that goes through the whole optimization procedure
+  (measure only, automatic mode for 60 days with a restart, suggestions, restore, frost).
+- `python tests/ha_smoke.py` (in an environment with the `homeassistant` package): loads the integration in a real HA
+  with fake Teco WEB entities. It goes through the setup flow, entities, writes, panel data, restore and removal.
+- `python tests/panel_demo.py`: creates `tests/panel_demo/index.html` with the panel over data from the simulation.
+
+Fixed entity_ids: `sensor.tc_optimalizace_stav`, `sensor.tc_optimalizace_navrh`, `select.tc_optimalizace_rezim`,
+`button.tc_optimalizace_schvalit`, `button.tc_optimalizace_zamitnout`, `button.tc_optimalizace_obnovit_puvodni`
+and other `sensor.tc_optimalizace_*`.
+
+---
+
+<a id="cesky"></a>
+
 # TČ Optimalizace
+
+*[English ↑](#readme)*
 
 Integrace do Home Assistantu, která sleduje tepelné čerpadlo, sama zkouší úpravy nastavení
 a vyhodnocuje, jestli pomohly. Cíl: méně startů TČ, nižší spotřeba a pořád stejná teplota v domě.
