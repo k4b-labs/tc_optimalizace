@@ -23,6 +23,7 @@ DOMAIN = "tc_optimalizace"
 STATES = {
     "sensor.tc_vykon": "0", "binary_sensor.tc_topeni_okruh_1_aktivni": "on", "binary_sensor.tc_tuv_ohrev": "off",
     "binary_sensor.tc_bivalent_stupen_1": "off", "binary_sensor.tc_bivalent_stupen_2": "off",
+    "binary_sensor.tc_stav_zobrazeni_an": "off",
     "sensor.tc_akumulacni_nadrz_teplota": "30.1", "sensor.tc_dum_teplota": "22.5", "sensor.tc_venkovni_teplota": "1.7",
     "number.tc_topeni_uspora_teplota": "22.5", "sensor.tc_ekv_voda_vypocet": "31", "sensor.tc_tuv_teplota": "44.7",
     "binary_sensor.tc_nocni_rezim_aktivni": "off", "number.tc_ekv_korekce": "0.0", "switch.tc_nocni_rezim": "off",
@@ -30,7 +31,8 @@ STATES = {
     "number.tc_ekv_voda_horni": "39.0", "number.tc_ekv_voda_spodni": "26.0",
     "number.tc_ekv_venkovni_spodni": "-20.0", "number.tc_ekv_venkovni_horni": "17.0", "switch.tc_topeni": "on",
     "number.tc_tuv_pozadovana_teplota": "44.0", "binary_sensor.tc_cirkulace_bezi": "off", "binary_sensor.tc_letni_rezim": "off",
-    "number.tc_letni_rezim_teplota": "21.0", "sensor.tc_venkovni_prumer_24h": "2.1",
+    "number.tc_letni_rezim_teplota": "21.0", "switch.tc_tuv_zapnuto": "on", "switch.cirkulace_tuv_zasuvka": "off", "sensor.tc_cas_plc": "12:00",
+    "sensor.tc_venkovni_prumer_24h": "2.1",
 }
 TIMES = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 30)]
 calls: list = []
@@ -157,10 +159,48 @@ async def main() -> None:
     ws_data.__wrapped__(hass, conn, {"id": 1}) if hasattr(ws_data, "__wrapped__") else ws_data(hass, conn, {"id": 1})
     assert "d" in sent, sent
     assert "dhw_findings" in sent["d"] and "summer_findings" in sent["d"], sorted(sent["d"])
+    assert sent["d"]["an"]["helper"] == "binary_sensor.tc_stav_zobrazeni_an", sent["d"]["an"]
+    assert hass.states.get("sensor.tc_optimalizace_an_ohrevy_dnes"), ents
     print("panel data klíče:", sorted(sent["d"].keys())[:12], "…")
 
+    # --- hlavní vypínač, zálohy a jejich obnovení (přes stejné volání jako panel)
+    from custom_components.tc_optimalizace import ws_action  # noqa: E402
+
+    async def act(**kw):
+        conn.user = SimpleNamespace(is_admin=True)
+        ws_action.__wrapped__(hass, conn, {"id": 2, **kw}) if hasattr(ws_action, "__wrapped__") else ws_action(hass, conn, {"id": 2, **kw})
+        for _ in range(3):
+            await hass.async_block_till_done(wait_background_tasks=True)
+            await asyncio.sleep(0.05)
+        return sent["d"]
+    d = await act(action="disable")
+    assert d["enabled"] is False and hass.states.get("switch.tc_optimalizace_zapnuto").state == "off"
+    await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.tc_optimalizace_zapnuto"}, blocking=True) if False else await act(action="enable")
+    assert hass.states.get("switch.tc_optimalizace_zapnuto").state == "on"
+    assert d["backups"] and d["backups"][-1]["auto"], "před optimalizací má vzniknout automatická záloha"
+    d = await act(action="backup", name="Moje")
+    bk = d["backups"][0]
+    assert bk["name"] == "Moje" and bk["items"]["number.tc_ekv_voda_horni"]["v"] == 39.0, bk
+    assert "switch.cirkulace_tuv_zasuvka" not in bk["items"], "zásuvka není nastavení PLC"
+    hass.states.async_set("number.tc_ekv_voda_horni", "35.0")
+    hass.states.async_set("select.tc_nocni_rezim_od", "20:00", {"options": TIMES})
+    hass.services.async_register("select", "select_option", sel)
+    hass.services.async_register("switch", "turn_on", sw_on)
+    hass.services.async_register("switch", "turn_off", sw_off)
+    d = await act(action="restore_backup", backup_id=bk["id"])
+    for _ in range(3):
+        rt._tick(dt_util.utcnow() + timedelta(minutes=5))
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert float(hass.states.get("number.tc_ekv_voda_horni").state) == 39.0 and hass.states.get("select.tc_nocni_rezim_od").state == "22:00"
+    assert rt.opt.st["job"] is None, rt.opt.st["job"]
+    print("zálohy:", [b["name"] for b in rt.opt.st["backups"]])
+    calls.clear()
+    rt.last_write.clear()
+    from homeassistant.components.select import SERVICE_SELECT_OPTION  # noqa: F401
+    rt.set_mode("measure")
+
     # --- režim Automaticky: hned se uloží původní hodnoty, výchozí stav se měří (zatím nic nemění)
-    await hass.services.async_call("select", "select_option", {"entity_id": "select.tc_optimalizace_rezim", "option": "auto"}, blocking=True)
+    rt.set_mode("auto")
     await hass.async_block_till_done(wait_background_tasks=True)
     print("stav:", hass.states.get("sensor.tc_optimalizace_stav").state)
     assert rt.opt.st["originals"]["korekce"] == 0.0 and rt.opt.st["originals"]["night_from"] == "22:00"

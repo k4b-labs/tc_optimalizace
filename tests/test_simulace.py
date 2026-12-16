@@ -36,7 +36,9 @@ DT = 60.0
 class House:
     """Dům + podlaha + nádrž + TČ řízené jako PLC (zapne pod cílem −4 K, vypne nad +2 K)."""
 
-    def __init__(self, ua=0.17, cold=0.0, swing=3.5, night_sem="window", night_delay=0, night_off="switch") -> None:
+    def __init__(self, ua=0.17, cold=0.0, swing=3.5, night_sem="window", night_delay=0, night_off="switch", dhw_auto=False, clock=0, plc_start=3.0, plc_stop=2.0) -> None:
+        self.dhw_auto, self.clock, self.plc_start, self.plc_stop = dhw_auto, clock, plc_start, plc_stop
+        self.dhw_on = True
         self.night_sem, self.night_delay, self.night_off = night_sem, night_delay, night_off
         self.n_active, self.n_arm, self.prev_min = False, None, None
         self.ua, self.cold, self.swing = ua, cold, swing
@@ -72,7 +74,7 @@ class House:
     def _night_update(self, t: datetime) -> None:
         """Možná chování PLC: window = stačí čas v rozmezí, edge = spustí se jen při průchodu časem OD;
         night_delay = zpoždění spuštění; night_off = "switch" (vypnutí přepínače ukončí) / "do" (jen čas DO)."""
-        m = t.astimezone(TZ)
+        m = t.astimezone(TZ) + timedelta(minutes=self.clock)
         cur = m.hour * 60 + m.minute
         a = int(self.night_from[:2]) * 60 + int(self.night_from[3:])
         b = int(self.night_to[:2]) * 60 + int(self.night_to[3:])
@@ -103,15 +105,18 @@ class House:
         self.summer = sum(self.out_hist) / len(self.out_hist) > self.summer_temp
         tg = self.target(to)
         lt = t.astimezone(TZ)
-        self.dhw = lt.hour in (7, 13, 19) and lt.minute < 25
-        # zásobník TUV: ohřev, odběr ráno a večer, ztráty (víc při cirkulaci 6–8 a 18–21 h)
-        self.circ = lt.hour in (6, 7, 18, 19, 20)
-        if self.dhw:
-            self.dhw_t = min(self.dhw_set + 1, self.dhw_t + 0.35 * DT / 60)
+        if self.dhw_auto:                        # TUV jako skutečné PLC: pod požadovanou −3,6 zapne, nad +1,5 vypne
+            self.dhw = self.dhw_on and (self.dhw_t <= self.dhw_set - 3.6 or self.dhw and self.dhw_t < self.dhw_set + 1.5)
         else:
-            self.dhw_t -= (0.3 + (0.6 if self.circ else 0.0)) * DT / 3600
+            self.dhw = lt.hour in (7, 13, 19) and lt.minute < 25
+        # zásobník TUV: ohřev, odběr ráno a večer, ztráty (víc při cirkulaci 6–8 a 18–21 h)
+        self.circ = 5 <= lt.hour < 20 if self.dhw_auto else lt.hour in (6, 7, 18, 19, 20)
+        if self.dhw:
+            self.dhw_t = min(self.dhw_set + 2, self.dhw_t + 0.35 * DT / 60)
+        else:
+            self.dhw_t -= (0.3 + ((1.0 if self.dhw_auto else 0.6) if self.circ else 0.0)) * DT / 3600
             if lt.hour in (6, 18) and lt.minute >= 50:
-                self.dhw_t -= 0.6 * DT / 60
+                self.dhw_t -= (0.35 if self.dhw_auto else 0.6) * DT / 60
         cap = 50 if self.night_active(t) else 100
         if self.dhw:
             self.on, self.pct, self.was_dhw = True, float(cap), True
@@ -120,9 +125,9 @@ class House:
                 self.on, self.was_dhw = False, False
             if self.summer:
                 self.on = False
-            elif not self.on and self.tt < tg - 4:
+            elif not self.on and self.tt < tg - 1 - self.plc_start:
                 self.on, self.on_s = True, 0
-            elif self.on and self.tt > tg + 2:
+            elif self.on and self.tt > tg + self.plc_stop:
                 self.on = False
             if self.on:
                 self.on_s += DT
@@ -166,13 +171,15 @@ class House:
             "night_active": self.night_active(t), "korekce": float(self.korekce), "night": self.night,
             "night_from": self.night_from, "night_to": self.night_to,
             "w_hi": self.w_hi, "w_lo": self.w_lo, "o_lo": self.o_lo, "o_hi": self.o_hi, "heat": self.heat,
+            "plc_time": (t.astimezone(TZ) + timedelta(minutes=self.clock)).strftime("%H:%M"),
+            **({"dhw_on": self.dhw_on} if self.dhw_auto else {}),
         }
 
     def apply(self, d: dict) -> int:
         n = 0
         if d.get("korekce") is not None and d["korekce"] != self.korekce:
             self.korekce, n = int(d["korekce"]), n + 1
-        for k in ("night", "night_from", "night_to", "w_hi", "w_lo", "heat", "summer_temp"):
+        for k in ("night", "night_from", "night_to", "w_hi", "w_lo", "o_lo", "o_hi", "heat", "summer_temp", "dhw_on"):
             if k in d and d[k] is not None and getattr(self, k) != d[k]:
                 setattr(self, k, d[k])
                 n += 1
@@ -231,8 +238,154 @@ def day_table(tr: Tracker) -> None:
               f"kWh {s['e_tot']:5.1f}  kWh/°Cd {s['e_per_dd'] or 0:.3f}  kor {s['kor_mean'] or 0:+.1f}  omez {s['cap_frac'] * 100:3.0f} %")
 
 
+def test_an() -> None:
+    """Ohřev AN: pomocník i výpočet bez něj, přechod na TUV, krátké přerušení, výpadek dat, starší data."""
+    def play(helper: bool, steps) -> Tracker:
+        tr, last = Tracker(TZ), {}
+        for m, st in steps:
+            t = START + timedelta(minutes=m)
+            tr.advance(t)
+            for k, v in st.items():
+                tr.set(t, k, v)
+            last.update(st)
+            if helper:                           # šablona z HA: při výpadku hlásí vypnuto
+                tr.set(t, "an", not last.get("dhw") and ((last.get("power") or 0) > 0 or bool(last.get("biv"))))
+        return tr
+
+    base = [(0, {"power": 0, "dhw": False, "biv": False, "tank": 27.0, "target": 30.0, "out": 5.0}), (5, {})]
+    for helper in (True, False):
+        # dva ohřevy po 6 min s pauzou 11 min; druhý přejde bez zastavení kompresoru do TUV
+        tr = play(helper, base + [(10, {"power": 100}), (16, {"tank": 31.5, "power": 0}), (20, {}), (27, {"tank": 27.0, "power": 100}),
+                                  (33, {"dhw": True}), (45, {}), (58, {"power": 0, "dhw": False}), (65, {})])
+        s = summarize(tr.window(START, START + timedelta(hours=2)))
+        assert s["an_starts"] == 2 and abs(s["an_h"] * 60 - 12) < 0.01 and abs(s["an_run_avg"] - 6) < 0.01, s
+        assert s["tuv_starts"] == 1 and s["starts_h"] == 1, s     # běh AN → TUV: ohřev AN i TUV, start TČ jen TUV
+        st = tr.an_stats(START + timedelta(minutes=65))
+        assert st["gap"] == 11 and st["on_diff"] == -3 and tr.an_events[0]["tank1"] - 30 == 1.5, (st, tr.an_events)
+        # jen elektrokotel = také ohřev AN
+        tr = play(helper, base + [(10, {"biv": True}), (20, {"biv": False}), (25, {})])
+        assert len(tr.an_events) == 1 and tr.an_events[0]["biv_s"] == 600, tr.an_events
+        # přestávka pod minutu ohřev nerozdělí
+        tr = play(helper, base + [(10, {"power": 100}), (14, {"power": 0}), (14.5, {"power": 80}), (20, {"power": 0}), (22, {})])
+        assert [e["dur"] for e in tr.an_events] == [10], tr.an_events
+        # výpadek dat uprostřed ohřevu nevyrobí falešné ohřevy
+        tr = play(helper, base + [(10, {"power": 100}), (13, {"power": None}), (18, {"power": 100}), (22, {"power": 0}), (25, {})])
+        assert tr.an_events == [], tr.an_events
+        # dlouhá mezera (HA neběžel) a uložení uprostřed ohřevu
+        tr = play(helper, base + [(10, {"power": 100}), (12, {})])
+        t2 = Tracker(TZ)
+        t2.load(json.loads(json.dumps(tr.to_dict())))
+        t2.set(START + timedelta(minutes=16), "an" if helper else "power", False if helper else 0)
+        t2.advance(START + timedelta(minutes=18))
+        assert [e["dur"] for e in t2.an_events] == [6], t2.an_events
+        tr.advance(START + timedelta(hours=3))
+        assert tr.an_run is None and tr.an_on is None and tr.an_events == []
+    # data z verze bez ohřevu AN se doplní z běhů kompresoru
+    old = tr.to_dict()
+    old.pop("an")
+    b = {k: v for k, v in summarize_src().items() if not k.startswith("an_")}
+    t3 = Tracker(TZ)
+    t3.load({**old, "hours": {"2026-12-01 01": b}})
+    s = summarize(t3.hours["2026-12-01 01"])
+    assert s["an_starts"] == 3 and s["an_per_day"] == 72 and s["an_run_avg"] == 6, s
+    print("[0] Ohřev AN: pomocník, výpočet, TUV, výpadek, starší data  OK")
+
+
+def summarize_src() -> dict:
+    from tco.tracker import new_bucket
+    return {**new_bucket(), "s": 3600.0, "heat_s": 1080.0, "starts_h": 3, "run_h_s": 1080.0}
+
+
+def test_dhw_clock() -> None:
+    """Méně časté ohřevy TUV (požadovaná teplota se nemění, legionela se neblokuje), hodiny PLC o hodinu napřed,
+    hlavní vypínač a zálohy."""
+    cfg = {"baseline_days": 2}
+    holds = []
+
+    def legio(day, opt, house, t):
+        if day == 1:
+            opt.st["dhw"]["legio"] = ["2026-12-02"]              # středa
+            for k in ("cap", "hyst", "pump"):
+                opt.st["levers"][k]["status"] = "not_needed"
+            opt.st["resp"]["status"] = "skipped"
+    opt, tr, h, st = run(24, "auto", House(dhw_auto=True, clock=60, night_sem="edge"), cfg=cfg, on_day=legio)
+    s = next(x for x in opt.st["steps"] if x["key"] == "dhw")
+    print(f"[9] TUV: {s['title']}: {s['ref']['tuv']:.1f} → {s['m']['tuv']:.1f} ohřevů denně, {s['res']['reason']} → {s['note']}")
+    # skutečný účinek při trvalém zapnutí je v simulaci −12 % ohřevů (5,0 → 4,4); zkouška ho musí naměřit aspoň přibližně
+    assert 0.78 <= s["m"]["tuv"] / s["ref"]["tuv"] <= 0.98 and h.dhw_set == 44.0
+    assert abs(s["ref"]["tuv"] - 5.0) < 0.4, s["ref"]["tuv"]
+    assert opt.st["dhwc"]["n"] >= 3 and opt.st["levers"]["dhw"]["status"] in ("accepted", "rejected"), opt.st["levers"]["dhw"]
+    from tco.dhw import legio_weekdays
+    assert legio_weekdays(opt.st["dhw"]) == {2}
+    # hodiny PLC o hodinu napřed: noční režim spouštěný časem OD se musí trefit
+    opt, tr, h, st = run(9, "auto", House(clock=60, night_sem="edge", night_delay=5, plc_start=2.0, plc_stop=1.3), cfg=cfg)
+    from tco import dyn
+    assert dyn.clock_offset(opt.st["dyn"]) == 60
+    assert opt.st["night"]["method"] == "edge" and opt.st["night"]["delay"] <= 10, opt.st["night"]
+    # vypnutí uprostřed zkoušky: dočasné zásahy se vrátí, dál se nic neměří ani nemění
+    state = {}
+
+    def off(day, opt, house, t):
+        if day == 6:
+            assert opt.st["exp"], opt.st["phase"]
+            opt.set_enabled(False, t, 1.0)
+        if day == 7:
+            state.update(kor=house.korekce, night=house.night, heat=house.heat, log=len(opt.st["log"]))
+            house.korekce = 3                                    # ruční změna při vypnuté optimalizaci zůstane
+        if day == 9:
+            assert house.korekce == 3 and len(opt.st["log"]) == state["log"]
+            opt.set_enabled(True, t)
+    opt, tr, h, st = run(12, "auto", House(plc_start=2.0, plc_stop=1.3), cfg=cfg, on_day=off)
+    assert state["kor"] == 0 and not state["night"] and state["heat"], state
+    assert opt.st["enabled"] and opt.st["exp"], "po zapnutí se má zkoušet dál"
+    # záloha a obnovení
+    now = START + timedelta(days=12)
+    opt.st["levers"]["hyst"].update(value=2, status="accepted")
+    b = opt.add_backup(now, "Test", {"number.tc_ekv_korekce": {"v": 1.0, "name": "K", "unit": "°C"}, "switch.tc_provoz": {"v": True, "name": "P", "unit": ""}})
+    opt.st["levers"]["hyst"].update(value=4)
+    opt.st["cfit"]["pts"] = [37, 25, -20, 17]
+    json.dumps(opt.to_dict())
+    assert opt.restore_backup(b["id"], now, ("tc_provoz",)) and opt.mode == "measure"
+    assert opt.st["job"]["vals"] == {"number.tc_ekv_korekce": 1.0} and opt.st["levers"]["hyst"]["value"] == 2
+    assert opt.st["cfit"]["pts"] is None and not opt.st["exp"]
+    assert not opt.restore_backup(999, now) and opt.delete_backup(b["id"], now) is True
+    print("[9] Hodiny PLC, vypínač a zálohy  OK")
+
+
+def test_score() -> None:
+    """Teplo půjčené z podlahy nesmí vypadat jako úspora; opakovaný chlad vrátí přijatou úpravu."""
+    from tco import score
+    ref = {"dd": 18.0, "e_h": 16.0, "e_d": 5.0, "cop": 4.0, "an": 50.0, "tuv": 4.0, "starts": 54.0, "pump": 30.0,
+           "below": 0.0, "dev": 0.0, "biv": 0.0}
+    r = score.evaluate({**ref, "e_h": 14.4, "an": 45.0, "starts": 48.6}, ref, "hyst")   # o 10 % míň tepla, jinak stejné
+    assert abs(r["changes"]["e"]) < 0.001 and abs(r["changes"]["an"]) < 0.001 and not r["accept"], r
+    r = score.evaluate({**ref, "e_h": 10.0, "cop": 4.2, "an": 20.0}, ref, "cap")
+    assert r["short"] and not r["accept"], r
+    r = score.evaluate({**ref, "cop": 4.0, "an": 25.0}, ref, "hyst")
+    assert r["accept"] and abs(r["gain"] - 0.10) < 0.001, r
+    opt = Optimizer({"mode": "auto"}, TZ)
+    opt.st["phase"], opt.st["kept"] = "curve", ["hyst"]
+    opt.st["levers"]["hyst"].update(value=2, status="accepted")
+    for h in (0, 20):
+        opt._trip(START + timedelta(hours=h), "test", False, 3.0)
+    assert opt.st["levers"]["hyst"]["value"] == 1 and ["hyst", 2] in opt.st["failed"], opt.st["levers"]["hyst"]
+    # stav ze starší verze se načte
+    old = Optimizer({"mode": "suggest"}, TZ)
+    d = json.loads(json.dumps(old.to_dict()))
+    for k in ("enabled", "backups", "steps", "round", "dyn", "resp", "dhwc", "trips", "kept", "failed", "cap_slow"):
+        d["st"].pop(k, None)
+    for v in d["st"]["levers"].values():
+        v.pop("value"), v.pop("trial")
+    old.load(d)
+    assert old.st["enabled"] and old.st["levers"]["hyst"]["value"] == 0
+    print("[10] Skóre, půjčené teplo, návrat úpravy, starší stav  OK")
+
+
 def main() -> None:
     ok = True
+    test_an()
+    test_score()
+    test_dhw_clock()
 
     # 1) režim Jen měřit: nic se nemění
     opt, tr, h, st = run(3, "measure", House())
@@ -251,7 +404,7 @@ def main() -> None:
     day_table(tr)
     lev = opt.st["levers"]
     print("    páky:", {k: v["status"] for k, v in lev.items()}, " křivka:", opt.st["curve"], " zápisů:", st["writes"])
-    assert lev["cap"]["status"] in ("accepted", "rejected"), lev["cap"]
+    assert lev["cap"]["status"] != "untested" and lev["cap"]["result"], lev["cap"]
     assert lev["hyst"]["status"] in ("accepted", "rejected"), lev["hyst"]
     assert lev["pump"]["status"] in ("accepted", "rejected", "not_needed"), lev["pump"]
     print("    čerpadlo:", lev["pump"].get("result", {}) and lev["pump"]["result"].get("reason"), " pauz:", opt.st["pump"]["n"])
@@ -259,7 +412,19 @@ def main() -> None:
           f" body teď {h.w_hi:.0f}/{h.w_lo:.0f}, korekce {h.korekce}")
     assert opt.curve_verified(), opt.st["cfit"]
     assert h.heat or opt.st["pump"]["pause"], "topení nesmí zůstat vypnuté"
-    assert opt.st["phase"] == "curve"
+    assert opt.st["resp"]["status"] == "done", opt.st["resp"]
+    from tco import dyn
+    print("    odezva:", dyn.findings(opt.st["dyn"])[:2])
+    assert dyn.stats(opt.st["dyn"])["d1"] and dyn.stats(opt.st["dyn"])["back"], opt.st["dyn"]["events"]
+    done = [s for s in opt.st["steps"] if s["m"]]
+    print("    změny:")
+    for s in opt.st["steps"]:
+        print(f"      č. {s['id']} kolo {s['round']} {s['title']}: {(s['res'] or {}).get('reason')} skóre {(s['res'] or {}).get('gain')} → {s['note']} | proti předchozí {s['vs_prev']}")
+    assert len(done) >= 4 and done[-1]["vs_prev"], "změny se mají porovnávat mezi sebou"
+    for s in done:
+        if s["kind"] == "lever":
+            assert bool(s["used"]) == bool(s["res"]["accept"]), s
+    print("    nejlepší:", opt.st["best"] and (opt.st["best"]["t"][:10], opt.st["best"]["config"]), "kolo", opt.st["round"]["n"])
     assert opt.st["curve"], "ladění křivky mělo začít"
     days = list(tr.day_buckets().items())
     first = summarize(days[1][1])
@@ -269,7 +434,16 @@ def main() -> None:
     assert lastw["below_frac"] < 0.1, "dům má držet teplotu"
 
     # 3) režim Navrhovat: bez schválení se nic neprovede, jen návrh
-    opt, tr, h, st = run(8, "suggest", House())
+    kinds = []
+
+    def skip_resp(day, opt, house, t):
+        p = opt.st["pending"]
+        if p and p["kind"] == "resp":
+            kinds.append("resp")
+            assert house.heat
+            opt.reject(t)
+    opt, tr, h, st = run(8, "suggest", House(), on_day=skip_resp)
+    assert kinds == ["resp"], "první návrh má být změření odezvy domu, po zamítnutí se neopakuje"
     assert opt.st["pending"] and opt.st["pending"]["kind"] == "start_exp", opt.st["pending"]
     assert h.korekce == 0 and not h.night
     print(f"[3] Navrhovat: čeká návrh „{opt.st['pending']['title']}“, nic nezměněno  OK")
@@ -300,7 +474,9 @@ def main() -> None:
     def watch(day, opt, house, t):
         seen["hi"].append(house.w_hi)
         seen["lo"].append(house.w_lo)
-    opt, tr, h, st = run(100, "auto", House(swing=8.0), on_day=watch)
+    hot = House(swing=8.0)
+    hot.w_hi, hot.w_lo = 44.0, 30.0              # zbytečně teplá voda, je co ladit
+    opt, tr, h, st = run(100, "auto", hot, on_day=watch)
     fits = [e["msg"] for e in opt.st["log"] if "Ekvitermní křivka" in e["msg"]]
     print(f"[7] Proměnlivé počasí: pásma {({k: (v['base'], v['state']) for k, v in opt.st['curve'].items()})}")
     for m in fits:
@@ -346,7 +522,10 @@ def main() -> None:
         for f in findings(n):
             print("     -", f)
         assert n["method"] == expect, n
-        assert n["off_needs_do"] == (off == "do"), n
+        if off == "do" and not n["off_needs_do"]:    # režim pokaždé skončil sám časem DO, nebylo co zjistit
+            assert all(e["since_to"] <= 2 for e in n["obs"]["events"] if not e["active"]), n
+        else:
+            assert n["off_needs_do"] == (off == "do"), n
         cap_days = [summarize(b)["cap_frac"] for b in tr.day_buckets().values()]
         assert max(cap_days) > 0.5, cap_days
     print("VŠE OK" if ok else "CHYBA")

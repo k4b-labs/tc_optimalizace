@@ -22,7 +22,7 @@ import custom_components  # noqa: E402  (ve venv může existovat jiný balík c
 custom_components.__path__.insert(0, os.path.join(ROOT, "custom_components"))
 from custom_components.tc_optimalizace import runtime as R  # noqa: E402
 
-DAYS = 40
+DAYS = 60
 T.START = (dt_util.utcnow() - timedelta(days=DAYS)).replace(minute=0, second=0, microsecond=0)
 dt_util.set_default_time_zone(T.TZ)
 opt, tr, house, _ = T.run(DAYS, "suggest", T.House(), approve_all=True)
@@ -36,6 +36,24 @@ rt = object.__new__(R.Runtime)
 rt.tracker, rt.opt, rt.desired = tr, opt, {"korekce": house.korekce, "night": house.night}
 rt.ents = {k: v for k, v in R.INPUTS.items()}
 rt.cfg = R.DEFAULTS
+NAMES = {"number.tc_ekv_voda_horni": ("Ekviterm – horní teplota vody", "°C"), "number.tc_ekv_voda_spodni": ("Ekviterm – spodní teplota vody", "°C"),
+         "number.tc_ekv_venkovni_spodni": ("Ekviterm – spodní venkovní teplota", "°C"), "number.tc_ekv_venkovni_horni": ("Ekviterm – horní venkovní teplota", "°C"),
+         "number.tc_ekv_korekce": ("Korekce ekvitermní teploty", "°C"), "number.tc_tuv_pozadovana_teplota": ("TUV požadovaná teplota", "°C"),
+         "switch.tc_tuv_zapnuto": ("Ohřev TUV", ""), "switch.tc_nocni_rezim": ("Noční režim", ""), "select.tc_nocni_rezim_od": ("Noční režim od", ""),
+         "select.tc_nocni_rezim_do": ("Noční režim do", ""), "switch.tc_topeni": ("Topení", ""), "number.tc_topeni_uspora_teplota": ("Topení teplota úspora", "°C"),
+         "number.tc_letni_rezim_teplota": ("Teplota pro letní režim", "°C"), "switch.tc_provoz": ("Hlavní vypínač TČ", "")}
+
+
+def items(old: bool) -> dict:
+    v = [39.0, 26.0, -20.0, 17.0, 0.0, 44.0, True, False, "22:00", "07:00", True, 22.5, 21.0, True]
+    if not old:
+        v[0], v[4], v[7] = house.w_hi - 1, float(house.korekce), house.night
+    return {e: {"v": x, "name": n, "unit": u, "info": e.endswith("provoz")} for (e, (n, u)), x in zip(NAMES.items(), v)}
+
+
+opt.add_backup(T.START, "Před optimalizací (automatická)", items(True), auto=True)
+opt.add_backup(dt_util.utcnow() - timedelta(days=3), "Ruční záloha", items(False))
+rt.current_items = lambda settled=True: items(False)
 vals = house.readings(dt_util.utcnow())
 rt.values = lambda: vals
 rt.snap = rt.snapshot(dt_util.utcnow(), vals)

@@ -18,6 +18,7 @@ INPUTS: dict[str, str] = {
     "dhw": "binary_sensor.tc_tuv_ohrev",                         # ohřev TUV běží
     "biv": "binary_sensor.tc_bivalent_stupen_1",                 # bivalentní zdroj (elektrokotel) běží
     "biv2": "binary_sensor.tc_bivalent_stupen_2",
+    "an": "binary_sensor.tc_stav_zobrazeni_an",                  # ohřev akumulační nádrže běží (pomocník; bez něj se dopočítá)
     "tank": "sensor.tc_akumulacni_nadrz_teplota",
     "house": "sensor.tc_dum_teplota",
     "out": "sensor.tc_venkovni_teplota",
@@ -36,13 +37,16 @@ INPUTS: dict[str, str] = {
     "o_hi": "number.tc_ekv_venkovni_horni",                      # křivka: horní venkovní teplota
     "heat": "switch.tc_topeni",                                  # topení zapnuto (test pauz čerpadla)
     "dhw_set": "number.tc_tuv_pozadovana_teplota",               # jen čtení – integrace TUV nemění
+    "dhw_on": "switch.tc_tuv_zapnuto",                           # vypínač ohřevu TUV (méně časté ohřevy; teplota se nemění)
     "circ": "binary_sensor.tc_cirkulace_bezi",
+    "circ2": "switch.cirkulace_tuv_zasuvka",                     # cirkulace řízená mimo PLC (zásuvka), jen čtení
+    "plc_time": "sensor.tc_cas_plc",                             # hodiny PLC (kontrola posunu)
     "summer_active": "binary_sensor.tc_letni_rezim",
     "summer_temp": "number.tc_letni_rezim_teplota",              # teplota pro letní režim (ovládá se)
     "out24_plc": "sensor.tc_venkovni_prumer_24h",
 }
 REQUIRED_INPUTS = ("power", "pump", "dhw", "tank", "house", "out", "setpoint", "korekce", "night")
-CONTROL_KEYS = ("korekce", "night", "night_from", "night_to", "w_hi", "w_lo", "summer_temp")
+CONTROL_KEYS = ("korekce", "night", "night_from", "night_to", "w_hi", "w_lo", "o_lo", "o_hi", "summer_temp")
 CONF_EL_POWER = "el_power"      # volitelně skutečný příkon TČ (W nebo kW)
 
 # --- režimy

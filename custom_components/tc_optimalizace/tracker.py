@@ -7,6 +7,7 @@ odhad tepla a elektřiny. Hodinové kbelíky se drží 21 dní, starší se slou
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from statistics import median
 from typing import Any, Callable
 
 from .energy import START_KWH, el_kw, heat_kw
@@ -17,6 +18,9 @@ MAX_GAP_S = 900            # delší výpadek dat (restart HA) se nepočítá
 ON_PCT = 0.5               # kompresor běží, když je výkon nad touto hodnotou
 BELOW_K = 0.25             # "pod požadovanou" = o víc než 0,25 °C níž
 OVER_K = 0.35
+AN_MERGE_S = 60            # kratší přestávka ohřev AN nepřeruší, kratší ohřev se nepočítá
+AN_EVENTS = 300
+TUV_MERGE_S = 600          # kratší přerušení ohřevu TUV = pořád jeden ohřev (stejně jako dhw.py)
 
 
 def new_bucket() -> dict[str, Any]:
@@ -32,6 +36,8 @@ def new_bucket() -> dict[str, Any]:
         "target_sum": 0.0, "target_n": 0.0, "kor_sum": 0.0, "kor_n": 0.0, "cap_s": 0.0,
         "q_h": 0.0, "q_d": 0.0, "e_h": 0.0, "e_d": 0.0, "e_biv_h": 0.0, "e_biv_d": 0.0,
         "er_h": 0.0, "er_d": 0.0, "er_n": 0.0,
+        "an_n": 0.0, "an_s": 0.0, "an_starts": 0, "an_run_s": 0.0,   # ohřev akumulační nádrže
+        "tuv_starts": 0, "circ_s": 0.0,
         "prof": {},
     }
 
@@ -86,6 +92,11 @@ def summarize(b: dict) -> dict[str, Any]:
         "dd": dd,
         "q_h": b["q_h"], "q_d": b["q_d"],
         "e_h": e_h, "e_d": e_d, "e_tot": e_h + e_d,
+        "an_h": b["an_s"] / 3600, "an_frac": _div(b["an_s"], b["an_n"]), "an_starts": b["an_starts"],
+        "tuv_starts": b["tuv_starts"], "circ_h": b["circ_s"] / 3600,
+        "an_per_day": _div(b["an_starts"] * 86400, b["an_n"]),
+        "an_run_avg": _div(b["an_run_s"] / 60, b["an_starts"]),
+        "an_per_dd": _div(b["an_starts"], dd) if dd >= 0.5 else None,
         "real": bool(b["er_n"] > 0.9 * b["s"] and b["s"]),
         "cop_h": _div(b["q_h"], b["e_h"]),
         "starts_per_dd": _div(b["starts_h"], dd) if dd >= 0.5 else None,
@@ -108,6 +119,14 @@ class Tracker:
         self.last: datetime | None = None
         self.profile = "base"
         self.totals = {"e": 0.0, "q": 0.0}
+        # ohřev akumulační nádrže (AN)
+        self.an_on: bool | None = None
+        self.an_run: dict | None = None
+        self.an_events: list[dict] = []
+        self.an_prev_end: str | None = None
+        self.an_back: str | None = None         # kdy se vrátila data po výpadku
+        self.dhw_end: str | None = None         # konec posledního ohřevu TUV
+        self.an_dhw = False                     # v pauze mezi ohřevy AN se ohřívala TUV
 
     # ------------------------------------------------------------ uložení
     def to_dict(self) -> dict:
@@ -116,6 +135,8 @@ class Tracker:
             "run": None if not self.run else {**self.run, "t0": self.run["t0"].isoformat()},
             "pump_t0": self.pump_t0.isoformat() if self.pump_t0 else None,
             "last": self.last.isoformat() if self.last else None,
+            "an": {"on": self.an_on, "run": self.an_run, "events": self.an_events, "prev_end": self.an_prev_end,
+                   "back": self.an_back, "dhw": self.an_dhw, "dhw_end": self.dhw_end},
         }
 
     def load(self, d: dict | None) -> None:
@@ -126,8 +147,16 @@ class Tracker:
         self.days = d.get("days", {})
         self.totals = d.get("totals", self.totals)
         for b in list(self.hours.values()) + list(self.days.values()):
+            if "an_n" not in b:                 # data ze starší verze: ohřev AN ≈ běh kompresoru mimo TUV
+                b.update(an_n=b.get("s", 0.0), an_s=b.get("heat_s", 0.0), an_starts=b.get("starts_h", 0),
+                         an_run_s=b.get("run_h_s", 0.0), tuv_starts=b.get("starts_d", 0))
             for k, v in new_bucket().items():
                 b.setdefault(k, v)
+        a = d.get("an") or {}
+        self.an_on, self.an_run = a.get("on"), a.get("run")
+        self.an_events = a.get("events", [])
+        self.an_prev_end, self.an_back, self.an_dhw = a.get("prev_end"), a.get("back"), a.get("dhw", False)
+        self.dhw_end = a.get("dhw_end")
         r = d.get("run")
         self.run = {**r, "t0": datetime.fromisoformat(r["t0"])} if r else None
         self.pump_t0 = datetime.fromisoformat(d["pump_t0"]) if d.get("pump_t0") else None
@@ -151,6 +180,13 @@ class Tracker:
         self.advance(ts)
         old = self.cur.get(key)
         self.cur[key] = value
+        if key in ("an", "power", "dhw", "biv", "biv2"):
+            self._an_update(ts)
+        if key == "dhw" and value is not None and old is not None and bool(value) != bool(old):
+            if not value:
+                self.dhw_end = ts.isoformat()
+            elif not self.dhw_end or (ts - datetime.fromisoformat(self.dhw_end)).total_seconds() > TUV_MERGE_S:
+                self.bucket(self.hkey(ts))["tuv_starts"] += 1
         if key == "power":
             was = old is not None and old > ON_PCT
             now = value is not None and value > ON_PCT
@@ -190,12 +226,93 @@ class Tracker:
             b["e_h"] += START_KWH
         self.totals["e"] += START_KWH
 
+    # ------------------------------------------------------------ ohřev akumulační nádrže
+    def _an_now(self) -> bool | None:
+        """Běží ohřev AN? Podle pomocníka, bez něj stejným výpočtem. None = chybí data z TČ
+        (pomocník při výpadku hlásí vypnuto, proto se výkon a TUV kontrolují vždy)."""
+        c = self.cur
+        if c.get("power") is None or c.get("dhw") is None:
+            return None
+        if c.get("an") is not None:
+            return bool(c["an"])
+        return not c["dhw"] and bool(c["power"] > ON_PCT or c.get("biv") or c.get("biv2"))
+
+    def _an_update(self, ts: datetime) -> None:
+        if self.cur.get("dhw"):
+            self.an_dhw = True
+        old, new = self.an_on, self._an_now()
+        if new is old:
+            return
+        self.an_on = new
+        c = self.cur
+        if old is None:
+            self.an_back = ts.isoformat()
+        if new:
+            if self.an_run:                     # přestávka kratší než AN_MERGE_S: ohřev pokračuje
+                self.an_run.update(off=None, lost=False)
+                return
+            # začátek hned po výpadku dat není skutečný start
+            partial = bool(self.an_back) and (ts - datetime.fromisoformat(self.an_back)).total_seconds() < AN_MERGE_S
+            gap = None
+            if self.an_prev_end and not self.an_dhw:
+                gap = (ts - datetime.fromisoformat(self.an_prev_end)).total_seconds() / 60
+            self.an_run = {"t0": ts.isoformat(), "hk": self.hkey(ts), "off": None, "lost": False, "partial": partial,
+                           "gap": gap, "tank0": c.get("tank"), "target0": c.get("target"), "out": c.get("out"),
+                           "biv_s": 0.0}
+            self.an_dhw = False
+        elif self.an_run and not self.an_run["off"]:
+            self.an_run.update(off=ts.isoformat(), lost=new is None, tank1=c.get("tank"), target1=c.get("target"))
+
+    def _an_finish(self) -> None:
+        r, self.an_run = self.an_run, None
+        if r["lost"]:                           # konec neznámý (výpadek dat)
+            self.an_prev_end = None
+            return
+        dur = (datetime.fromisoformat(r["off"]) - datetime.fromisoformat(r["t0"])).total_seconds()
+        if dur < AN_MERGE_S:
+            return
+        self.an_prev_end = r["off"]
+        if r["partial"]:
+            return
+        b = self.bucket(r["hk"])
+        b["an_starts"] += 1
+        b["an_run_s"] += dur
+        self.an_events = (self.an_events + [{
+            "t0": r["t0"], "dur": dur / 60, **{k: r.get(k) for k in ("gap", "tank0", "tank1", "target0", "target1", "out", "biv_s")},
+        }])[-AN_EVENTS:]
+
+    def an_recent(self, now: datetime, hours: int = 24) -> list[dict]:
+        since = now - timedelta(hours=hours)
+        return [e for e in self.an_events if datetime.fromisoformat(e["t0"]) >= since]
+
+    def an_stats(self, now: datetime, hours: int = 24) -> dict[str, Any]:
+        """Souhrn ohřevů AN; on_diff / off_diff = o kolik se nádrž liší od vypočtené teploty při zapnutí / vypnutí."""
+        ev = self.an_recent(now, hours)
+
+        def med(vals) -> float | None:
+            v = [x for x in vals if x is not None]
+            return median(v) if v else None
+
+        def diff(e: dict, i: str) -> float | None:
+            t, g = e.get("tank" + i), e.get("target" + i)
+            return None if t is None or g is None else t - g
+
+        return {"n": len(ev), "run": med(e["dur"] for e in ev), "gap": med(e["gap"] for e in ev),
+                "on_diff": med(diff(e, "0") for e in ev), "off_diff": med(diff(e, "1") for e in ev)}
+
     def advance(self, ts: datetime) -> None:
+        self._advance(ts)
+        r = self.an_run
+        if r and r["off"] and (ts - datetime.fromisoformat(r["off"])).total_seconds() >= AN_MERGE_S:
+            self._an_finish()
+
+    def _advance(self, ts: datetime) -> None:
         if self.last is None or ts <= self.last:
             self.last = self.last or ts
             return
         if (ts - self.last).total_seconds() > MAX_GAP_S:
             self.last = ts
+            self.an_on = self.an_run = self.an_prev_end = None
             return
         t = self.last
         while t < ts:
@@ -237,6 +354,14 @@ class Tracker:
             kw = elp / 1000.0 if elp > 50 else elp
             b["er_n"] += dt
             b["er_d" if dhw else "er_h"] += kw * dt / 3600
+        if self.an_on is not None:
+            b["an_n"] += dt
+            if self.an_on:
+                b["an_s"] += dt
+                if self.an_run and (c.get("biv") or c.get("biv2")):
+                    self.an_run["biv_s"] += dt
+        if c.get("circ") or c.get("circ2"):
+            b["circ_s"] += dt
         if c.get("pump"):
             b["pump_s"] += dt
         if c.get("biv") or c.get("biv2"):
@@ -284,6 +409,13 @@ class Tracker:
         if c.get("night_active"):
             b["cap_s"] += dt
 
+    def pause(self, now: datetime) -> None:
+        """Přeruší měření (optimalizace byla vypnutá): čas od posledního údaje se nezapočítá."""
+        self.last = now
+        self.run = self.pump_t0 = self.dhw_end = None
+        self.an_on = self.an_run = self.an_prev_end = None
+        self.cur = {}
+
     # ------------------------------------------------------------ úklid
     def prune(self, now: datetime) -> None:
         limit = self.local(now - timedelta(days=KEEP_HOURS_DAYS)).strftime("%Y-%m-%d %H")
@@ -317,6 +449,25 @@ class Tracker:
         b = self.last_hours(now, hours)
         v = _div(b["out_sum"], b["out_n"])
         return v if v is not None else self.cur.get("out")
+
+    def by_out(self, now: datetime, days: int = 21) -> list[dict]:
+        """Provoz podle AKTUÁLNÍ venkovní teploty (po 3 °C), z hodinových dat."""
+        groups: dict[int, dict] = {}
+        for k in self.hour_keys(now - timedelta(days=days), now):
+            b = self.hours[k]
+            o = _div(b["out_sum"], b["out_n"])
+            if o is None or b["s"] < 1800:
+                continue
+            g = int(o // 3) * 3
+            groups[g] = merge(groups.get(g, new_bucket()), b)
+        out = []
+        for g, b in sorted(groups.items()):
+            s = summarize(b)
+            if s["hours"] >= 3:
+                out.append({"from": g, "to": g + 3, "hours": s["hours"], "an": s["an_per_day"], "an_run": s["an_run_avg"],
+                            "an_frac": s["an_frac"], "e_h": s["e_h"] / s["hours"] * 24, "cop": s["cop_h"],
+                            "target": s["target_mean"], "pump": s["pump_duty"]})
+        return out
 
     def day_buckets(self) -> dict[str, dict]:
         out = {d: dict(b) for d, b in self.days.items()}

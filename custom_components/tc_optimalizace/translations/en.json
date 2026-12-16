@@ -10,6 +10,7 @@
           "dhw": "DHW heating running",
           "biv": "Backup heater (stage 1)",
           "biv2": "Backup heater (stage 2)",
+          "an": "Buffer tank heating running – optional helper",
           "tank": "Buffer tank temperature",
           "house": "House temperature",
           "out": "Outdoor temperature",
@@ -30,6 +31,9 @@
           "heat": "Heating switch (pump pause test, controlled)",
           "dhw_set": "DHW setpoint (read only)",
           "circ": "DHW circulation running",
+          "dhw_on": "DHW heating switch (postponing heating, controlled)",
+          "circ2": "DHW circulation outside the PLC, e.g. a smart plug (read only)",
+          "plc_time": "PLC clock",
           "summer_active": "Summer mode active",
           "summer_temp": "Summer mode temperature (controlled)",
           "out24_plc": "Outdoor temperature – 24 h average (PLC)"
@@ -81,6 +85,7 @@
           "dhw": "DHW heating running",
           "biv": "Backup heater (stage 1)",
           "biv2": "Backup heater (stage 2)",
+          "an": "Buffer tank heating running – optional helper",
           "tank": "Buffer tank temperature",
           "house": "House temperature",
           "out": "Outdoor temperature",
@@ -101,6 +106,9 @@
           "heat": "Heating switch (pump pause test, controlled)",
           "dhw_set": "DHW setpoint (read only)",
           "circ": "DHW circulation running",
+          "dhw_on": "DHW heating switch (postponing heating, controlled)",
+          "circ2": "DHW circulation outside the PLC, e.g. a smart plug (read only)",
+          "plc_time": "PLC clock",
           "summer_active": "Summer mode active",
           "summer_temp": "Summer mode temperature (controlled)",
           "out24_plc": "Outdoor temperature – 24 h average (PLC)"
@@ -137,6 +145,18 @@
       "starty_dnes_tuv": {
         "name": "Starts today (DHW)"
       },
+      "an_ohrevy_dnes": {
+        "name": "Buffer tank heatings today"
+      },
+      "an_doba_dnes": {
+        "name": "Buffer tank heating time today"
+      },
+      "an_delka_24h": {
+        "name": "Average buffer tank heating length (24 h)"
+      },
+      "an_pauza_24h": {
+        "name": "Typical pause between buffer tank heatings (24 h)"
+      },
       "starty_24h": {
         "name": "Starts in 24 h"
       },
@@ -163,6 +183,11 @@
       },
       "korekce_ucena": {
         "name": "Learned curve correction"
+      }
+    },
+    "switch": {
+      "zapnuto": {
+        "name": "Optimization enabled"
       }
     },
     "select": {

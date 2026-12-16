@@ -1,4 +1,4 @@
-"""Statistiky ohřevu TUV a vyhodnocení, co by pomohlo. Požadovanou teplotu TUV integrace NIKDY nemění.
+"""Statistiky ohřevu TUV, vliv cirkulace a vyhodnocení, co by pomohlo. Požadovanou teplotu TUV integrace NIKDY nemění.
 
 Sleduje každý ohřev (začátek, délka, teplota na začátku a na konci, venkovní teplota, odhad spotřeby,
 elektrokotel, krátká přerušení) a chladnutí zásobníku mezi ohřevy (s cirkulací a bez ní).
@@ -13,11 +13,13 @@ from .energy import cop, el_kw
 MERGE_MIN = 10          # nový start do 10 min po konci = pokračování téhož ohřevu (přerušení)
 MAX_EVENTS = 400
 ON_PCT = 0.5
+LEGIO_T = 55.0          # nad touto teplotou jde o ochranu proti legionele
 DAYS = 14               # vyhodnocuje se posledních 14 dní
 
 
 def new_state() -> dict:
-    return {"cur": None, "events": [], "last": None, "out_max": {}, "loss": {"circ": [0.0, 0.0], "nocirc": [0.0, 0.0]}}
+    return {"cur": None, "events": [], "last": None, "out_max": {}, "loss": {"circ": [0.0, 0.0], "nocirc": [0.0, 0.0]},
+            "hour": None, "hours": [], "legio": [], "first": None}
 
 
 def _f(v: Any) -> float | None:
@@ -41,6 +43,11 @@ def observe(d: dict, now: datetime, tz, vals: dict) -> None:
         dt = (now - datetime.fromisoformat(last["t"])).total_seconds()
         if not 0 < dt <= 900:
             dt = 0.0
+    d["first"] = d["first"] or now.isoformat()
+    if temp is not None and temp >= LEGIO_T and day not in d["legio"]:
+        d["legio"] = (d["legio"] + [day])[-12:]
+    circ = bool(vals.get("circ") or vals.get("circ2"))
+    _hour(d, now, tz, temp, on, circ, dt)
     cur = d["cur"]
     # průběh ohřevu
     if cur and dt:
@@ -57,7 +64,7 @@ def observe(d: dict, now: datetime, tz, vals: dict) -> None:
     if not on and not cur and last and dt and temp is not None and last.get("temp") is not None:
         h = now.astimezone(tz).hour
         if 0 <= h < 5 and temp <= last["temp"]:
-            key = "circ" if vals.get("circ") else "nocirc"
+            key = "circ" if circ else "nocirc"
             d["loss"][key][0] += last["temp"] - temp
             d["loss"][key][1] += dt / 3600
     # začátek / konec
@@ -83,6 +90,42 @@ def observe(d: dict, now: datetime, tz, vals: dict) -> None:
         if not ev.get("closed") and now - datetime.fromisoformat(ev["end"]) > timedelta(minutes=MERGE_MIN):
             ev["closed"] = True
     d["last"] = {"t": now.isoformat(), "temp": temp, "out": out, "p": p, "biv": biv}
+
+
+def _hour(d: dict, now: datetime, tz, temp: float | None, on: bool, circ: bool, dt: float) -> None:
+    """Pokles teploty zásobníku po celých hodinách bez ohřevu a kolik minut v nich běžela cirkulace."""
+    lt = now.astimezone(tz)
+    key, h = lt.strftime("%Y-%m-%d %H"), d["hour"]
+    if h and h["k"] != key:
+        if h["s"] >= 3300 and not h["heat"] and h["a"] is not None and temp is not None:
+            d["hours"] = (d["hours"] + [{"k": h["k"], "drop": round(h["a"] - temp, 2), "circ": round(h["circ"] / 60, 1)}])[-24 * 21:]
+        h = None
+    if not h:
+        h = d["hour"] = {"k": key, "a": temp, "s": 0.0, "circ": 0.0, "heat": False}
+    h["s"] += dt
+    if circ:
+        h["circ"] += dt
+    h["heat"] = h["heat"] or on
+
+
+def circ_stats(d: dict) -> dict:
+    """Vliv cirkulace: pokles TUV v hodinách s cirkulací a bez ní. Používá se spodní čtvrtina hodin s cirkulací,
+    protože ve stejnou dobu se i odebírá voda (větší poklesy jsou odběr, ne ztráta)."""
+    hs = d.get("hours") or []
+    no = sorted(x["drop"] for x in hs if x["circ"] < 0.5)
+    ci = sorted(x["drop"] for x in hs if x["circ"] >= 3)
+    days = len({x["k"][:10] for x in hs}) or 1
+    out = {"n_no": len(no), "n_circ": len(ci), "loss_no": None, "loss_circ": None, "extra_k_day": None}
+    if len(no) >= 6:
+        out["loss_no"] = max(0.0, no[len(no) // 2])
+    if len(ci) >= 8 and out["loss_no"] is not None:
+        out["loss_circ"] = max(0.0, ci[len(ci) // 4])
+        out["extra_k_day"] = max(0.0, out["loss_circ"] - out["loss_no"]) * len(ci) / days
+    return out
+
+
+def legio_weekdays(d: dict) -> set[int]:
+    return {datetime.strptime(x, "%Y-%m-%d").weekday() for x in d.get("legio") or []}
 
 
 def _med(xs: list[float]) -> float | None:
@@ -148,10 +191,20 @@ def findings(d: dict, now: datetime) -> list[str]:
                    "pro ohřev TUV, požadovaná teplota by zůstala stejná.")
     if s["biv_n"]:
         out.append(f"{s['biv_n']}× ohřev s elektrokotlem (např. legionela) – ten je nejdražší, kontrolujte, jak často běží.")
-    lc, ln = s["loss_circ"], s["loss_nocirc"]
-    if lc is not None and ln is not None:
-        out.append(f"Zásobník v noci chladne o {ln:.1f} °C/h bez cirkulace a o {lc:.1f} °C/h při cirkulaci." +
-                   (" Cirkulace ztráty výrazně zvyšuje – kratší doba cirkulace by ušetřila ohřevy." if lc > 1.5 * ln + 0.1 else ""))
-    elif ln is not None:
-        out.append(f"Zásobník v noci chladne o {ln:.1f} °C/h.")
+    c = circ_stats(d)
+    if c["loss_circ"] is not None:
+        out.append(f"Zásobník chladne asi o {c['loss_no']:.1f} °C/h bez cirkulace a o {c['loss_circ']:.1f} °C/h s cirkulací "
+                   f"(z {c['n_no']} a {c['n_circ']} hodin bez ohřevu).")
+        per_heat = (s["temp1_med"] or 0) - (s["temp0_med"] or 0)
+        if c["extra_k_day"] and per_heat > 2:
+            n = c["extra_k_day"] / per_heat
+            if n >= 0.2:
+                out.append(f"Cirkulace tak stojí nejvýš asi {n:.1f} ohřevu TUV denně navíc (část poklesu může být odběr vody). Pomohlo by zkrátit její běh "
+                           "nebo ji nepouštět, když nikdo vodu nepotřebuje. Integrace cirkulaci nepřepíná, řídí ji vaše automatizace.")
+            else:
+                out.append("Cirkulace ohřevy TUV skoro nepřidává, na její době není co získat.")
+    elif c["loss_no"] is not None:
+        out.append(f"Zásobník bez cirkulace chladne asi o {c['loss_no']:.1f} °C/h; vliv cirkulace se ještě měří.")
+    if d.get("legio"):
+        out.append(f"Poslední ohřev proti legionele (nad {LEGIO_T:.0f} °C): {d['legio'][-1]}.")
     return out

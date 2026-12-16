@@ -10,6 +10,7 @@
           "dhw": "Ohřev TUV běží",
           "biv": "Bivalentní zdroj (1. stupeň)",
           "biv2": "Bivalentní zdroj (2. stupeň)",
+          "an": "Ohřev akumulační nádrže (AN) běží – volitelný pomocník",
           "tank": "Teplota akumulační nádrže",
           "house": "Teplota v domě",
           "out": "Venkovní teplota",
@@ -25,11 +26,14 @@
           "mode": "Režim",
           "w_hi": "Ekviterm – horní teplota vody (ovládá se)",
           "w_lo": "Ekviterm – spodní teplota vody (ovládá se)",
-          "o_lo": "Ekviterm – spodní venkovní teplota",
-          "o_hi": "Ekviterm – horní venkovní teplota",
+          "o_lo": "Ekviterm – spodní venkovní teplota (ovládá se)",
+          "o_hi": "Ekviterm – horní venkovní teplota (ovládá se)",
           "heat": "Topení – vypínač (test pauz čerpadla, ovládá se)",
           "dhw_set": "TUV požadovaná teplota (jen čtení)",
           "circ": "Cirkulace TUV běží",
+          "dhw_on": "Zapnutí ohřevu TUV (odkládání ohřevu, ovládá se)",
+          "circ2": "Cirkulace TUV mimo PLC, např. zásuvka (jen čtení)",
+          "plc_time": "Hodiny PLC",
           "summer_active": "Letní režim aktivní",
           "summer_temp": "Teplota pro letní režim (ovládá se)",
           "out24_plc": "Venkovní teplota – průměr 24 h (PLC)"
@@ -81,6 +85,7 @@
           "dhw": "Ohřev TUV běží",
           "biv": "Bivalentní zdroj (1. stupeň)",
           "biv2": "Bivalentní zdroj (2. stupeň)",
+          "an": "Ohřev akumulační nádrže (AN) běží – volitelný pomocník",
           "tank": "Teplota akumulační nádrže",
           "house": "Teplota v domě",
           "out": "Venkovní teplota",
@@ -96,11 +101,14 @@
           "mode": "Režim",
           "w_hi": "Ekviterm – horní teplota vody (ovládá se)",
           "w_lo": "Ekviterm – spodní teplota vody (ovládá se)",
-          "o_lo": "Ekviterm – spodní venkovní teplota",
-          "o_hi": "Ekviterm – horní venkovní teplota",
+          "o_lo": "Ekviterm – spodní venkovní teplota (ovládá se)",
+          "o_hi": "Ekviterm – horní venkovní teplota (ovládá se)",
           "heat": "Topení – vypínač (test pauz čerpadla, ovládá se)",
           "dhw_set": "TUV požadovaná teplota (jen čtení)",
           "circ": "Cirkulace TUV běží",
+          "dhw_on": "Zapnutí ohřevu TUV (odkládání ohřevu, ovládá se)",
+          "circ2": "Cirkulace TUV mimo PLC, např. zásuvka (jen čtení)",
+          "plc_time": "Hodiny PLC",
           "summer_active": "Letní režim aktivní",
           "summer_temp": "Teplota pro letní režim (ovládá se)",
           "out24_plc": "Venkovní teplota – průměr 24 h (PLC)"
@@ -137,6 +145,18 @@
       "starty_dnes_tuv": {
         "name": "Starty TČ dnes (TUV)"
       },
+      "an_ohrevy_dnes": {
+        "name": "Ohřevy AN dnes"
+      },
+      "an_doba_dnes": {
+        "name": "Doba ohřevu AN dnes"
+      },
+      "an_delka_24h": {
+        "name": "Průměrná délka ohřevu AN (24 h)"
+      },
+      "an_pauza_24h": {
+        "name": "Obvyklá pauza mezi ohřevy AN (24 h)"
+      },
       "starty_24h": {
         "name": "Starty TČ za 24 h"
       },
@@ -163,6 +183,11 @@
       },
       "korekce_ucena": {
         "name": "Naučená korekce ekvitermy"
+      }
+    },
+    "switch": {
+      "zapnuto": {
+        "name": "Optimalizace zapnuta"
       }
     },
     "select": {

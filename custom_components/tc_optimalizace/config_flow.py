@@ -18,12 +18,15 @@ from .const import (
 
 DOMAINS = {
     "power": ["sensor"], "pump": ["binary_sensor", "switch"], "dhw": ["binary_sensor", "switch"],
-    "biv": ["binary_sensor"], "biv2": ["binary_sensor"], "tank": ["sensor"], "house": ["sensor"],
+    "biv": ["binary_sensor"], "biv2": ["binary_sensor"], "an": ["binary_sensor", "input_boolean"],
+    "tank": ["sensor"], "house": ["sensor"],
     "out": ["sensor"], "setpoint": ["number", "sensor", "input_number"], "target": ["sensor"],
     "dhw_temp": ["sensor"], "night_active": ["binary_sensor"], "korekce": ["number"],
     "night": ["switch"], "night_from": ["select"], "night_to": ["select"],
     "w_hi": ["number"], "w_lo": ["number"], "o_lo": ["number"], "o_hi": ["number"], "heat": ["switch"],
-    "dhw_set": ["number"], "circ": ["binary_sensor", "switch"], "summer_active": ["binary_sensor"],
+    "dhw_set": ["number"], "circ": ["binary_sensor", "switch"], "dhw_on": ["switch"],
+    "circ2": ["switch", "binary_sensor", "input_boolean"], "plc_time": ["sensor"],
+    "summer_active": ["binary_sensor"],
     "summer_temp": ["number"], "out24_plc": ["sensor"],
 }
 

@@ -21,8 +21,8 @@ from .runtime import Runtime, async_restore_on_remove
 from .support import async_setup_support
 
 _LOGGER = logging.getLogger(__name__)
-PLATFORMS = ["sensor", "select", "button"]
-VERSION = "0.3.3"
+PLATFORMS = ["sensor", "select", "button", "switch"]
+VERSION = "0.5.0"
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
@@ -52,8 +52,10 @@ def ws_data(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg
 
 @websocket_api.websocket_command({
     vol.Required("type"): f"{DOMAIN}/action",
-    vol.Required("action"): vol.In(["approve", "reject", "restore", "mode"]),
+    vol.Required("action"): vol.In(["approve", "reject", "restore", "mode", "enable", "disable", "backup", "restore_backup", "delete_backup"]),
     vol.Optional("mode"): vol.In(MODES),
+    vol.Optional("backup_id"): int,
+    vol.Optional("name"): vol.All(str, vol.Length(max=80)),
 })
 @websocket_api.require_admin
 @callback
@@ -71,6 +73,14 @@ def ws_action(hass: HomeAssistant, connection: websocket_api.ActiveConnection, m
         rt.restore()
     elif a == "mode" and msg.get("mode"):
         rt.set_mode(msg["mode"])
+    elif a in ("enable", "disable"):
+        rt.set_enabled(a == "enable")
+    elif a == "backup":
+        rt.create_backup(msg.get("name"))
+    elif a == "restore_backup" and "backup_id" in msg:
+        rt.restore_backup(msg["backup_id"])
+    elif a == "delete_backup" and "backup_id" in msg:
+        rt.delete_backup(msg["backup_id"])
     connection.send_result(msg["id"], rt.panel_data())
 
 

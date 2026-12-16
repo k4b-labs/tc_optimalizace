@@ -24,7 +24,7 @@ class TcEntity(Entity):
             model="Optimalizace tepelného čerpadla", entry_type=DeviceEntryType.SERVICE)
 
     def _platform_domain(self) -> str:
-        for base, dom in (("SensorEntity", "sensor"), ("SelectEntity", "select"), ("ButtonEntity", "button")):
+        for base, dom in (("SensorEntity", "sensor"), ("SelectEntity", "select"), ("ButtonEntity", "button"), ("SwitchEntity", "switch")):
             if any(c.__name__ == base for c in type(self).__mro__):
                 return dom
         return "sensor"

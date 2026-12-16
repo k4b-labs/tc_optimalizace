@@ -19,8 +19,10 @@ from .const import (
     SAVE_SECONDS, STORAGE_VERSION, TICK_SECONDS,
 )
 from . import dhw as dhw_obs
+from . import dyn as dyn_obs
+from . import score
 from . import night as night_obs
-from .optimizer import LEVERS, STATUS_NAMES, Optimizer, band_of
+from .optimizer import LEVERS, lever_label, STATUS_NAMES, Optimizer, band_of
 from .tracker import summarize
 
 _LOGGER = logging.getLogger(__name__)
@@ -31,6 +33,10 @@ NOTIFY_ID = f"{DOMAIN}_navrh"
 
 def store_for(hass: HomeAssistant, entry_id: str) -> Store:
     return Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry_id}")
+
+
+# v záloze jsou vidět, ale obnovením se nikdy nepřepnou
+NO_RESTORE = ("tc_provoz", "tc_nouzovy_provoz")
 
 
 def parse_state(st: State | None) -> Any:
@@ -89,14 +95,14 @@ class Runtime:
             self.opt.mode = self.cfg.get("mode", MODE_MEASURE)
         now = dt_util.utcnow()
         for key, eid in self.ents.items():
-            self.tracker.set(now, key, parse_state(self.hass.states.get(eid)))
+            self.tracker.set(now, key, self._parse(key, self.hass.states.get(eid)))
         rev = {eid: k for k, eid in self.ents.items()}
 
         @callback
         def _changed(event: Event) -> None:
             key = rev.get(event.data["entity_id"])
-            if key:
-                self.tracker.set(dt_util.utcnow(), key, parse_state(event.data.get("new_state")))
+            if key and self.opt.st["enabled"]:
+                self.tracker.set(dt_util.utcnow(), key, self._parse(key, event.data.get("new_state")))
                 if key in ("power", "dhw", "pump") and self.desired is not None:
                     self._tick(dt_util.utcnow())          # hystereze: reagovat hned na start / stop
 
@@ -131,15 +137,15 @@ class Runtime:
         await self.async_save()
 
     async def release_heating(self) -> None:
-        """Topení vypnuté kvůli pauze čerpadla se při zastavení integrace hned zapne zpět."""
-        p = self.opt.st["pump"]
-        if not p["owned"] or "heat" not in self.ents:
-            return
-        try:
-            await asyncio.wait_for(self._call(self.ents["heat"], True), WRITE_TIMEOUT)
-            p.update(owned=False, pause=None)
-        except Exception as err:
-            _LOGGER.warning("TČ Optimalizace: zapnutí Topení při zastavení selhalo: %s", err)
+        """Topení a ohřev TUV dočasně vypnuté integrací se při jejím zastavení hned zapnou zpět."""
+        for st, key, hold in ((self.opt.st["pump"], "heat", "pause"), (self.opt.st["dhwc"], "dhw_on", "hold")):
+            if not st["owned"] or key not in self.ents:
+                continue
+            try:
+                await asyncio.wait_for(self._call(self.ents[key], True), WRITE_TIMEOUT)
+                st.update({"owned": False, hold: None})
+            except Exception as err:
+                _LOGGER.warning("TČ Optimalizace: zapnutí %s při zastavení selhalo: %s", self.ents[key], err)
 
     def _data(self) -> dict:
         self.tracker.prune(dt_util.utcnow())
@@ -154,13 +160,21 @@ class Runtime:
 
     # ------------------------------------------------------------ hodnoty
     def values(self) -> dict[str, Any]:
-        return {k: parse_state(self.hass.states.get(eid)) for k, eid in self.ents.items()}
+        return {k: self._parse(k, self.hass.states.get(eid)) for k, eid in self.ents.items()}
+
+    @staticmethod
+    def _parse(key: str, st: State | None) -> Any:
+        if key == "plc_time":                                # text „HH:MM“
+            return st.state if st and ":" in st.state else None
+        return parse_state(st)
 
     # ------------------------------------------------------------ hlavní krok
     @callback
     def _tick(self, now: datetime) -> None:
-        self.tracker.advance(now)
         vals = self.values()
+        if self.opt.st["enabled"]:
+            self.tracker.advance(now)
+        self._auto_backup(now, vals)
         try:
             self.desired = self.opt.tick(now, self.tracker, vals)
         except Exception:                                    # chyba v logice nesmí shodit HA
@@ -168,6 +182,8 @@ class Runtime:
             self.desired = None
         if self.desired:
             self._apply(now, vals)
+        if self.opt.st["job"]:
+            self._run_job(now)
         self._events()
         self.snap = self.snapshot(now, vals)
         async_dispatcher_send(self.hass, self.signal)
@@ -178,7 +194,7 @@ class Runtime:
             if key not in self.ents:
                 continue
             have = vals.get(key)
-            if key in ("korekce", "w_hi", "w_lo"):
+            if key in ("korekce", "w_hi", "w_lo", "o_lo", "o_hi"):
                 same = have is not None and abs(have - want) < 0.5
             else:
                 same = have == want
@@ -203,8 +219,33 @@ class Runtime:
             self.opt.restored()
             self.opt.log(now, "Původní nastavení TČ obnoveno")
 
-    async def _write(self, key: str, value: Any) -> None:
-        eid = self.ents[key]
+    def _run_job(self, now: datetime) -> None:
+        """Obnovení ze zálohy: rozdílné hodnoty zapíše po jedné, každou zkusí nejvýš 4×."""
+        job = self.opt.st["job"]
+        left, failed = 0, []
+        for eid, want in job["vals"].items():
+            st = self.hass.states.get(eid)
+            have = parse_state(st)
+            if have == want or isinstance(have, float) and isinstance(want, (int, float)) and abs(have - want) < 0.05:
+                continue
+            if job["tries"].get(eid, 0) >= 4 and eid not in self.inflight:
+                failed.append((st.name if st else eid))
+                continue
+            left += 1
+            if eid in self.inflight or now - self.last_write.get(eid, datetime.min.replace(tzinfo=now.tzinfo)) < WRITE_GAP:
+                continue
+            job["tries"][eid] = job["tries"].get(eid, 0) + 1
+            self.inflight.add(eid)
+            self.last_write[eid] = now
+            self.opt.note_write(now)
+            self.hass.async_create_background_task(self._write(eid, want, eid), f"{DOMAIN}_restore_{eid}")
+        if not left:
+            self.opt.st["job"] = None
+            self.opt.log(now, f"Nastavení ze zálohy „{job['name']}“ obnoveno"
+                         + (f"; nepodařilo se: {', '.join(failed)}" if failed else ""), "safety" if failed else "approved")
+
+    async def _write(self, key: str, value: Any, eid: str | None = None) -> None:
+        eid = eid or self.ents[key]
         try:
             async with self.write_lock:
                 await asyncio.wait_for(self._call(eid, value), WRITE_TIMEOUT)
@@ -255,6 +296,72 @@ class Runtime:
         self.opt.reject(dt_util.utcnow())
         self._tick(dt_util.utcnow())
 
+    def set_enabled(self, on: bool) -> None:
+        now = dt_util.utcnow()
+        was = self.opt.st["enabled"]
+        if was:
+            self.tracker.advance(now)
+        self.opt.set_enabled(on, now, self.tracker.out_avg(now))
+        if on and not was:                                   # doba vypnutí se do měření nepočítá
+            self.tracker.pause(now)
+            for key, eid in self.ents.items():
+                self.tracker.set(now, key, self._parse(key, self.hass.states.get(eid)))
+        self._tick(now)
+        self.schedule_save()
+
+    # ------------------------------------------------------------ zálohy
+    def plc_entities(self) -> list[str]:
+        """Všechna nastavení z PLC: čísla, výběry a vypínače ze stejné integrace (Teco WEB) jako korekce ekvitermy."""
+        from homeassistant.helpers import entity_registry as er
+        mine = [e for e in self.ents.values() if e.split(".", 1)[0] in ("number", "select", "switch") and e != self.ents.get("circ2")]
+        try:
+            reg = er.async_get(self.hass)
+            ref = reg.async_get(self.ents.get("korekce", ""))
+        except Exception:                                    # registr není k dispozici
+            return mine
+        if not ref or not ref.config_entry_id:
+            return mine
+        return [e.entity_id for e in er.async_entries_for_config_entry(reg, ref.config_entry_id)
+                if e.domain in ("number", "select", "switch") and not e.disabled_by]
+
+    def current_items(self, settled: bool = True) -> dict[str, dict]:
+        rev = {eid: k for k, eid in self.ents.items()}
+        vals = self.values()
+        fix = self.opt.settled(vals, self.tracker.out_avg(dt_util.utcnow())) if settled else {}
+        out = {}
+        for eid in self.plc_entities():
+            st = self.hass.states.get(eid)
+            v = parse_state(st)
+            if v is None:
+                continue
+            out[eid] = {"v": fix.get(rev.get(eid), v), "name": st.name, "unit": st.attributes.get("unit_of_measurement") or "",
+                        "info": eid.split(".", 1)[1] in NO_RESTORE}
+        return out
+
+    def _auto_backup(self, now: datetime, vals: dict) -> None:
+        """Záloha před optimalizací: jednou, než integrace cokoli změní."""
+        st = self.opt.st
+        if st["backups"] or st["backup_seq"] or st["phase"] != "baseline" or vals.get("korekce") is None or vals.get("night") is None:
+            return
+        self.opt.add_backup(now, "Před optimalizací (automatická)", self.current_items(), auto=True)
+
+    def create_backup(self, name: str | None) -> None:
+        now = dt_util.utcnow()
+        self.opt.add_backup(now, (name or "").strip() or "Ruční záloha", self.current_items())
+        self.schedule_save()
+
+    def delete_backup(self, bid: int) -> None:
+        self.opt.delete_backup(bid, dt_util.utcnow())
+        self.schedule_save()
+
+    def restore_backup(self, bid: int) -> None:
+        now = dt_util.utcnow()
+        if self.opt.backup(bid):
+            self.opt.add_backup(now, "Před obnovením (automatická)", self.current_items())
+            self.opt.restore_backup(bid, now, NO_RESTORE)
+        self._tick(now)
+        self.schedule_save()
+
     def restore(self) -> None:
         self.opt.restore_originals(dt_util.utcnow())
         self._tick(dt_util.utcnow())
@@ -271,7 +378,9 @@ class Runtime:
         out24 = tr.out_avg(now)
         return {
             "status": self.opt.status_text, "mode": self.opt.mode, "phase": self.opt.st["phase"],
+            "enabled": self.opt.st["enabled"],
             "pending": self.opt.st["pending"], "today": today, "h24": h24, "d7": d7,
+            "an": tr.an_stats(now),
             "totals": dict(tr.totals), "last": last, "out24": out24, "band": band_of(out24),
             "korekce_base": self.opt.base_korekce(out24) if self.opt.st["originals"] else None,
             "desired": self.desired,
@@ -280,20 +389,21 @@ class Runtime:
     def panel_data(self) -> dict[str, Any]:
         now = dt_util.utcnow()
         tr, st = self.tracker, self.opt.st
+        vals = self.values()
         days = []
         for d, b in list(tr.day_buckets().items())[-90:]:
             s = summarize(b)
             days.append({"date": d, **{k: s[k] for k in (
                 "hours", "starts_h", "starts_d", "run_h_avg", "pump_duty", "house_mean", "dev_mean", "out_mean",
                 "dd", "e_h", "e_d", "e_tot", "q_h", "starts_per_dd", "e_per_dd", "kor_mean", "cap_frac",
-                "biv_h_min", "tank_min", "tank_max", "target_mean", "real")}})
+                "biv_h_min", "tank_min", "tank_max", "target_mean", "real", "an_per_day", "an_h", "an_run_avg", "an_starts", "tuv_starts")}})
         hours = []
         for k in tr.hour_keys(now - timedelta(hours=47), now):
             s = summarize(tr.hours[k])
             hours.append({"h": k, "starts_h": s["starts_h"], "starts_d": s["starts_d"],
                           "comp_frac": s["comp_frac"], "pump_duty": s["pump_duty"], "tank_min": s["tank_min"],
                           "tank_max": s["tank_max"], "house": s["house_mean"], "out": s["out_mean"],
-                          "pct": s["pct_avg"], "e": s["e_tot"]})
+                          "pct": s["pct_avg"], "an_starts": s["an_starts"], "tuv_starts": s["tuv_starts"], "an_frac": s["an_frac"], "e": s["e_tot"]})
         # srovnání: výchozí stav vs. posledních 7 dní
         base = None
         if st["baseline_start"]:
@@ -310,7 +420,9 @@ class Runtime:
                 for d in keys:
                     agg = merge(agg, tr.day_buckets()[d])
                 base = summarize(agg)
-        levers = [{"key": k, "name": LEVERS[k], "status": v["status"], "status_name": STATUS_NAMES.get(v["status"], v["status"]),
+        recent = summarize(tr.last_hours(now, 24 * 7))
+        levers = [{"key": k, "name": LEVERS[k], "value": v["value"], "now": self.opt._value(k, now),
+                   "label": lever_label(k, int(v["value"] or 0), vals.get("dhw_set")), "status": v["status"], "status_name": STATUS_NAMES.get(v["status"], v["status"]),
                    "result": v.get("result")} for k, v in st["levers"].items()]
         return {
             "now": now.isoformat(), "mode": self.opt.mode, "modes": MODE_NAMES, "status": self.opt.status_text,
@@ -318,14 +430,24 @@ class Runtime:
             "cap_min_out": self.opt.cap_min_out(), "safe_until": st["safe_until"], "exp": st["exp"],
             "exp_arm": self.opt.exp_arm(now), "originals": st["originals"], "writes": st["writes"],
             "baseline": base, "baseline_start": st["baseline_start"], "baseline_end": st["baseline_end"],
-            "recent": summarize(tr.last_hours(now, 24 * 7)), "today": self.snap.get("today"),
+            "recent": recent, "today": self.snap.get("today"),
             "h24": self.snap.get("h24"), "days": days, "hours": hours, "log": st["log"][-80:][::-1],
-            "values": self.values(), "desired": self.desired, "out24": tr.out_avg(now),
+            "values": vals, "desired": self.desired, "out24": tr.out_avg(now),
             "band": band_of(tr.out_avg(now)), "entities": self.ents, "settings": self.cfg,
             "has_real_power": "el_power" in self.ents,
+            "enabled": st["enabled"], "backups": st["backups"][::-1], "now_items": self.current_items(False), "job": st["job"],
+            "progress": self.opt.progress(now, tr), "round": st["round"], "best": st["best"],
+            "steps": st["steps"][::-1], "step_now": self.opt.exp_metrics(now, tr),
+            "base_m": st["baseline_m"] or (score.metrics(base) if base and base["hours"] >= 6 else None),
+            "recent_m": score.metrics(recent),
+            "dyn": dyn_obs.stats(st["dyn"]), "dyn_findings": dyn_obs.findings(st["dyn"]), "dyn_events": st["dyn"]["events"][-8:][::-1],
+            "by_out": tr.by_out(now), "circ_stats": dhw_obs.circ_stats(st["dhw"]),
             "night": {k: v for k, v in self.opt._night().items() if k != "obs"},
             "cfit": self.opt.st["cfit"], "curve_verified": self.opt.curve_verified(),
             "pump": self.opt.st["pump"],
+            "an": {"on": tr.an_on, "since": tr.an_run["t0"] if tr.an_run and tr.an_on else None,
+                   "helper": self.ents.get("an") if vals.get("an") is not None else None,
+                   "stats": tr.an_stats(now), "events": tr.an_recent(now)},
             "dhw_stats": dhw_obs.stats(self.opt.st["dhw"], now), "dhw_findings": dhw_obs.findings(self.opt.st["dhw"], now),
             "dhw_events": [{k: e.get(k) for k in ("t0", "dur", "temp0", "tmax", "out", "e", "restarts", "biv_s")}
                            for e in self.opt.st["dhw"].get("events", [])[-15:][::-1]],
@@ -343,10 +465,11 @@ async def async_restore_on_remove(hass: HomeAssistant, entry: ConfigEntry) -> No
     st = (data.get("opt") or {}).get("st") or {}
     orig = st.get("originals")
     ents = entity_map(entry)
-    if (st.get("pump") or {}).get("owned") and ents.get("heat"):
-        orig = {**(orig or {}), "heat": True}
+    for part, key in (("pump", "heat"), ("dhwc", "dhw_on")):
+        if (st.get(part) or {}).get("owned") and ents.get(key):
+            orig = {**(orig or {}), key: True}
     if orig:
-        for key in (*CONTROL_KEYS, "heat"):
+        for key in (*CONTROL_KEYS, "heat", "dhw_on"):
             want = orig.get(key)
             eid = ents.get(key)
             if want is None or not eid:

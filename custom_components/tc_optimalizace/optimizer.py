@@ -1,20 +1,23 @@
 """Rozhodování optimalizace (bez závislosti na Home Assistant).
 
 Postup:
-  1. Výchozí stav: několik dní jen měří (nic nemění).
-  2. Test „Omezení výkonu“ (noční režim TČ = max 50 %): střídá dny se zkouškou a bez ní,
-     porovná starty, spotřebu a pohodlí přepočtené na denostupně (aby nerozhodovalo počasí).
-  3. Test „Širší hystereze nádrže“: korekce ekvitermy +h, když TČ topí, a −h, když stojí.
-  4. Ladění teploty vody: v každém pásmu venkovních teplot snižuje korekci o 1 °C (po několika dnech),
-     dokud dům drží teplotu. Když přestane, vrátí o 1 °C zpět a hodnotu si pamatuje.
-     Pak dál hlídá (změna počasí, přetápění).
+  1. Výchozí stav: několik dní jen měří (nic nemění). Z toho se počítá, o kolik se co zlepšilo.
+  2. Odezva domu: jednou nechá podlahu stát a změří, kdy dům začne chladnout a kdy se zase ohřeje.
+  3. Kolo zkoušek: mění vždy jen jednu věc (omezení výkonu, hystereze nádrže, četnost ohřevů TUV, pauzy
+     podlahy), střídá dny se změnou a bez ní a porovná je přepočtené na počasí (score.py).
+     Co pomohlo, zůstane a zkusí se o krok dál; co ne, vrátí se.
+  4. Teplota vody: v každém pásmu venkovních teplot ji snižuje po 1 °C, dokud dům drží teplotu; z naučených
+     pásem proloží křivku a nastaví její čtyři body.
+  5. Když se v kole něco změnilo, začne další (úpravy se navzájem ovlivňují, zkusí se i návrat o krok).
+     Kolo bez zlepšení = nejlepší nalezené nastavení; to se hlídá a po čase znovu prověří.
+Každá změna se zapisuje do st["steps"] (hodnoty, co je lepší a horší proti předchozí, jestli zůstala).
 
 Změny, které šetří nebo zkoušejí (snížení, zapnutí testu), v režimu „Navrhovat“ čekají na schválení.
 Změny k bezpečí (pojistka, návrat, zvýšení teploty) se dělají vždy hned.
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .const import (
@@ -23,20 +26,33 @@ from .const import (
     MODE_NAMES, MODE_SUGGEST,
 )
 from . import dhw as dhw_obs
+from . import dyn as dyn_obs
 from . import night as night_obs
-from .tracker import ON_PCT, Tracker, summarize
+from . import score
+from .tracker import ON_PCT, Tracker, merge, new_bucket, summarize
 
 LEVERS = {
     "cap": "Omezení výkonu TČ (noční režim, max 50 %)",
     "hyst": "Širší hystereze nádrže (korekce ± při běhu / stání)",
+    "dhw": "Méně časté ohřevy TUV (požadovaná teplota zůstává)",
     "pump": "Delší pauzy čerpadla podlahy (Topení vypnout, dokud dům neklesne o 0,1 °C)",
 }
-LEVER_ORDER = ["cap", "hyst", "pump"]
-TC_LEVERS = ("cap", "hyst")             # páky na četnost startů TČ
+LEVER_ORDER = ["cap", "hyst", "dhw", "pump"]
+LEVER_MAX = {"cap": 1, "hyst": 4, "dhw": 1, "pump": 2}
+CURVE_WAIT = timedelta(days=21)          # nejdéle tak dlouho se čeká na doladění ostatních pásem
+MAX_ROUNDS = 5                          # kol zkoušek v jednom hledání
+RECHECK = timedelta(days=45)            # po této době se nejlepší nastavení znovu prověří
+DHW_DROP, DHW_FLOOR = 5.5, 38.0         # TUV se začne ohřívat až o 5,5 °C pod požadovanou, nikdy ne pod 38 °C
+DHW_HOLD_MAX = timedelta(hours=16)
+DHW_WARM = (12, 15)                     # v nejteplejší části dne se ohřev TUV neodkládá
+DHW_WAIT = timedelta(minutes=25)
+RESP_DROP, RESP_MAX, RESP_BACK = 0.2, timedelta(hours=10), timedelta(hours=12)
+RESP_WAIT = timedelta(days=5)
 SETTLE_H = 3            # hodin po přepnutí větve testu se nehodnotí (setrvačnost)
 SAFE_H = 6              # jak dlouho po zásahu pojistky nic nezkouší
 GUARD_MIN = 30          # minut pod hranicí, než pojistka zasáhne
 EXP_MAX_DAYS = 28
+DHW_BLOCK = 3                            # TUV se střídá po 3 dnech: odložený ohřev posouvá i ohřevy dalšího dne
 NIGHT_FROM, NIGHT_TO = "00:00", "23:30"
 NIGHT_WAIT = timedelta(minutes=20)     # tolik se čeká, než se noční režim po nastavení projeví
 PUMP_PAUSE_MAX = timedelta(minutes=60)  # nejdelší pauza čerpadla podlahy, kterou integrace drží
@@ -46,10 +62,6 @@ CURVE_REFIT = timedelta(days=7)
 SUMMER_REFIT = timedelta(days=14)
 SUMMER_MIN = 12.0                      # letní režim nikdy pod 12 °C
 SUMMER_GUARD = timedelta(hours=2)
-# úprava se přijme, jen když v domě není znatelně chladněji: průměr nejvýš o 0,1 °C níž, čas pod
-# požadovanou (o víc než 0,25 °C) nejvýš o 3 % delší než ve dnech bez úpravy
-COMFORT_DEV = 0.10
-COMFORT_BELOW = 0.03
 # typická venkovní teplota (průměr 24 h) v pásmu – pro proložení křivky
 BAND_X = {n: (hi - 3 if lo < -50 else lo + 3 if hi > 50 else (lo + hi) / 2) for lo, hi, n in BANDS}
 
@@ -60,8 +72,8 @@ def curve_line(pts, o: float) -> float:
     o = min(o_hi, max(o_lo, o))
     return w_hi + (w_lo - w_hi) * (o - o_lo) / (o_hi - o_lo)
 STATUS_NAMES = {
-    "untested": "čeká na test", "testing": "testuje se", "accepted": "používá se", "rejected": "nepomohlo",
-    "skipped": "vynecháno", "broken": "nefunguje", "not_needed": "není potřeba", "awaiting": "čeká na schválení",
+    "untested": "čeká na test", "testing": "zkouší se", "accepted": "používá se", "rejected": "nepomohlo",
+    "skipped": "zamítnuto", "broken": "nefunguje", "not_needed": "není potřeba", "awaiting": "čeká na schválení",
     "waiting": "čeká na teplejší počasí",
 }
 
@@ -75,57 +87,38 @@ def band_of(t: float | None) -> str:
     return BANDS[-1][2]
 
 
-def _per_dd(s: dict, key: str) -> float | None:
-    return s[key] / s["dd"] if s.get("dd") and s["dd"] >= 0.5 and s.get(key) is not None else None
+def dhw_threshold(setp: float) -> float:
+    return min(setp - 3.0, max(DHW_FLOOR, setp - DHW_DROP))
 
 
-def verdict(t: dict, c: dict, lever: str = "") -> dict:
-    """Porovná zkoušku (t) a srovnání bez změny (c); obojí výstup summarize()."""
-    res: dict[str, Any] = {"test": t, "ctrl": c}
-    if lever == "pump":
-        tp, cp = _per_dd(t, "pump_starts"), _per_dd(c, "pump_starts")
-        if not (tp is not None and cp):
-            res.update(accept=False, reason="málo dat (chybí topná sezóna)")
-            return res
-        pg = 1 - tp / cp
-        ec = (t["e_per_dd"] / c["e_per_dd"] - 1) if c.get("e_per_dd") and t.get("e_per_dd") is not None else 0.0
-        sg = (1 - t["starts_per_dd"] / c["starts_per_dd"]) if c.get("starts_per_dd") and t.get("starts_per_dd") is not None else 0.0
-        comfort = t["below_frac"] <= c["below_frac"] + COMFORT_BELOW and (t["dev_mean"] or 0) >= (c["dev_mean"] or 0) - COMFORT_DEV
-        accept = comfort and ((pg >= 0.25 and ec <= 0.02) or (ec <= -0.03 and pg >= 0))
-        why = [f"starty čerpadla {'−' if pg >= 0 else '+'}{abs(pg) * 100:.0f} %",
-               f"starty TČ {'−' if sg >= 0 else '+'}{abs(sg) * 100:.0f} %",
-               f"spotřeba {'+' if ec >= 0 else '−'}{abs(ec) * 100:.0f} %"]
-        if not comfort:
-            why.append("v domě chladněji")
-        res.update(accept=accept, pump_gain=pg, starts_gain=sg, energy_change=ec, comfort_ok=comfort, biv_ok=True,
-                   reason=", ".join(why))
-        return res
-    if not (t.get("starts_per_dd") is not None and c.get("starts_per_dd")):
-        res.update(accept=False, reason="málo dat (chybí topná sezóna)")
-        return res
-    sg = 1 - t["starts_per_dd"] / c["starts_per_dd"]
-    ec = (t["e_per_dd"] / c["e_per_dd"] - 1) if c.get("e_per_dd") else 0.0
-    comfort = t["below_frac"] <= c["below_frac"] + COMFORT_BELOW and (t["dev_mean"] or 0) >= (c["dev_mean"] or 0) - COMFORT_DEV
-    biv = (t["biv_per_dd"] or 0) <= (c["biv_per_dd"] or 0) + 2.0
-    accept = comfort and biv and ((sg >= 0.15 and ec <= 0.03) or (ec <= -0.03 and sg >= -0.05))
-    why = []
-    why.append(f"starty {'−' if sg >= 0 else '+'}{abs(sg) * 100:.0f} %")
-    why.append(f"spotřeba {'+' if ec >= 0 else '−'}{abs(ec) * 100:.0f} %")
-    if not comfort:
-        why.append("v domě chladněji")
-    if not biv:
-        why.append("častěji elektrokotel")
-    res.update(accept=accept, starts_gain=sg, energy_change=ec, comfort_ok=comfort, biv_ok=biv,
-               reason=", ".join(why))
-    return res
+def lever_label(lever: str, v: int, dhw_set: float | None = None) -> str:
+    """Název konkrétní hodnoty úpravy (0 = bez úpravy)."""
+    if not v:
+        return {"cap": "Bez omezení výkonu", "hyst": "Bez rozšíření hystereze nádrže",
+                "dhw": "Ohřev TUV řídí jen PLC", "pump": "Bez pauz čerpadla podlahy"}[lever]
+    if lever == "cap":
+        return "Omezení výkonu TČ na 50 % (noční režim)"
+    if lever == "hyst":
+        return f"Hystereze nádrže širší o ±{v} °C"
+    if lever == "dhw":
+        return "Méně časté ohřevy TUV" + (f" (ohřát, až klesne na {dhw_threshold(dhw_set):.1f} °C)".replace(".", ",") if dhw_set else "")
+    return "Pauzy čerpadla podlahy" + (" – delší" if v > 1 else "")
 
 
 def default_state() -> dict[str, Any]:
     return {
-        "phase": "baseline", "baseline_start": None, "baseline_end": None,
+        "enabled": True, "release": None, "backups": [], "backup_seq": 0, "job": None,
+        "phase": "baseline", "baseline_start": None, "baseline_end": None, "baseline_m": None,
         "originals": None, "restore": False,
-        "levers": {k: {"status": "untested", "result": None} for k in LEVER_ORDER},
-        "cap_min_out": None, "cap_block_date": None,
+        "levers": {k: {"status": "untested", "result": None, "value": 0, "trial": None} for k in LEVER_ORDER},
+        # hledání: kolo, co se v něm už zkoušelo, jestli přineslo změnu; nejlepší nalezené nastavení
+        "round": {"n": 1, "tried": [], "improved": False}, "best": None, "steps": [], "step_seq": 0, "water_ref": None,
+        "dyn": dyn_obs.new_state(),
+        # řízená zkouška odezvy domu: stage "wait" / "off" (podlaha stojí) / "on" (ohřívá se zpět)
+        "resp": {"status": "untested", "stage": None, "t0": None, "h0": None, "on": None},
+        # odkládání ohřevu TUV vypínačem (požadovaná teplota se nemění)
+        "dhwc": {"arm": None, "prev": None, "hold": None, "owned": False, "resume": None, "fails": 0, "n": 0},
+        "cap_min_out": None, "cap_block_date": None, "cap_slow": [], "trips": [], "kept": [], "failed": [], "curve_t": None,
         "exp": None, "curve": {}, "pending": None, "safe_until": None, "below_since": None,
         "writes": {"date": "", "n": 0, "limited": False}, "log": [], "seq": 0,
         # jak se noční režim TČ spouští: "window" = stačí, aby čas byl v okně od–do;
@@ -164,8 +157,15 @@ class Optimizer:
         st = default_state()
         st.update(d.get("st", {}))
         for k in LEVER_ORDER:
-            st["levers"].setdefault(k, {"status": "untested", "result": None})
-        for k in ("cfit", "pump", "dhw", "summer"):
+            lev = st["levers"].setdefault(k, {"status": "untested", "result": None})
+            lev.setdefault("trial", None)
+            if lev.get("value") is None:            # data ze starší verze: úprava byla jen zapnutá / vypnutá
+                lev["value"] = self._first(k) if lev["status"] == "accepted" else 0
+                if lev["status"] in ("testing", "awaiting"):
+                    lev["trial"] = self._first(k)
+        if st["exp"]:
+            st["exp"].setdefault("value", self._first(st["exp"]["lever"]))
+        for k in ("cfit", "pump", "dhw", "summer", "dyn", "resp", "dhwc", "round"):
             for kk, v in default_state()[k].items():
                 st[k].setdefault(kk, v)
         self.st = st
@@ -204,16 +204,139 @@ class Optimizer:
             self.st["restore"] = True
         if mode != MODE_MEASURE:
             self.st["restore"] = False
+            self.st["job"] = None
         self.log(now, f"Režim: {MODE_NAMES.get(old, old)} → {MODE_NAMES.get(mode, mode)}")
+
+    def _cancel(self, now: datetime) -> None:
+        """Zruší rozdělanou zkoušku a návrh (zkouška se později zopakuje)."""
+        self.st["pending"] = None
+        e = self.st["exp"]
+        if e:
+            self._settle_lever(e["lever"], "untested")
+            self.st["round"]["tried"] = [x for x in self.st["round"]["tried"] if x != [e["lever"], e.get("value", 1)]]
+            self._step_close(now, None, "zrušeno", used=False)
+            self.st["exp"] = None
+            self.st["phase"] = "levers"
+        for lev in self.st["levers"].values():          # změřeno, ale neschváleno: návrh se nabídne znovu po zkoušce
+            if lev["status"] == "awaiting":
+                lev.update(status="accepted" if lev["value"] else "untested", trial=None)
+                self.st["round"]["tried"] = [x for x in self.st["round"]["tried"] if x[0] not in self.st["levers"]
+                                             or self.st["levers"][x[0]] is not lev]
+        if self.st["resp"]["status"] == "running":
+            self.st["resp"].update(status="untested", stage=None)
+
+    def set_enabled(self, on: bool, now: datetime, out24: float | None = None) -> None:
+        """Hlavní vypínač. Vypnuto = neměří, nevyhodnocuje a nic nemění. Dočasné zásahy (zkouška, hystereze, pauzy)
+        se hned vrátí; trvale přijaté nastavení v TČ zůstane (původní vrátí obnovení ze zálohy)."""
+        if bool(on) == self.st["enabled"]:
+            return
+        self.st["enabled"] = bool(on)
+        if not on:
+            if self.control() and self.st["originals"]:
+                testing = self.st["exp"] and self.st["exp"]["lever"] == "cap"
+                self.st["release"] = {"korekce": self.base_korekce(out24)}
+                if testing or self._value("cap", now):
+                    self.st["release"]["night"] = False
+            self._cancel(now)
+        else:
+            self.st["release"] = None
+            self.st["below_since"] = None
+        self.log(now, "Optimalizace zapnuta" if on else "Optimalizace vypnuta: neměří, nevyhodnocuje a nic nemění", "baseline")
+
+    def _release_switches(self, vals: dict) -> dict:
+        """Vypínače, které dočasně vypnula integrace, se musí vrátit na zapnuto."""
+        out: dict[str, Any] = {}
+        for st, key, hold in ((self.st["pump"], "heat", "pause"), (self.st["dhwc"], "dhw_on", "hold")):
+            if st["owned"]:
+                st[hold] = None
+                if vals.get(key):
+                    st["owned"] = False
+                else:
+                    out[key] = True
+        return out
+
+    def _disabled(self, vals: dict) -> dict | None:
+        out = self._release_switches(vals)
+        r = self.st["release"]
+        if r:
+            left = {k: v for k, v in r.items() if vals.get(k) is not None and vals[k] != v}
+            out.update(left)
+            if not left and vals.get("korekce") is not None:
+                self.st["release"] = None
+        return out or None
+
+    # ------------------------------------------------------------ zálohy
+    def settled(self, vals: dict, out24: float | None) -> dict:
+        """Hodnoty do zálohy bez dočasných zásahů (hystereze, pauza čerpadla, odložený ohřev TUV)."""
+        out = {}
+        if self.control() and self.st["enabled"] and self.st["originals"]:
+            out["korekce"] = float(self.base_korekce(out24))
+            if self.st["exp"] and self.st["exp"]["lever"] == "cap":
+                out["night"] = bool(self.st["levers"]["cap"]["value"])
+        if self.st["pump"]["owned"]:
+            out["heat"] = True
+        if self.st["dhwc"]["owned"]:
+            out["dhw_on"] = True
+        return out
+
+    def learned(self) -> dict:
+        return {"levers": {k: int(v["value"] or 0) for k, v in self.st["levers"].items()},
+                "curve": {k: dict(b) for k, b in self.st["curve"].items()},
+                "pts": self.st["cfit"]["pts"], "summer": self.st["summer"]["value"]}
+
+    def add_backup(self, now: datetime, name: str, items: dict, auto: bool = False) -> dict:
+        self.st["backup_seq"] += 1
+        b = {"id": self.st["backup_seq"], "t": now.isoformat(), "name": name[:80], "auto": auto, "items": items,
+             "learned": self.learned()}
+        keep = [x for x in self.st["backups"] if x.get("auto")][:1]         # první automatická zůstává vždy
+        rest = [x for x in self.st["backups"] if x not in keep] + [b]
+        self.st["backups"] = keep + rest[-25:]
+        self.log(now, f"Vytvořena záloha nastavení: {name}")
+        return b
+
+    def backup(self, bid: int) -> dict | None:
+        return next((b for b in self.st["backups"] if b["id"] == bid), None)
+
+    def delete_backup(self, bid: int, now: datetime) -> bool:
+        b = self.backup(bid)
+        if not b or b is self.st["backups"][0] and b.get("auto"):
+            return False
+        self.st["backups"] = [x for x in self.st["backups"] if x["id"] != bid]
+        self.log(now, f"Smazána záloha nastavení: {b['name']}")
+        return True
+
+    def restore_backup(self, bid: int, now: datetime, skip: tuple[str, ...] = ()) -> bool:
+        """Vrátí nastavení ze zálohy: přepne na Jen měřit a hodnoty postupně zapíše runtime (st["job"])."""
+        b = self.backup(bid)
+        if not b:
+            return False
+        self._cancel(now)
+        self.mode = MODE_MEASURE
+        self.st["restore"], self.st["release"] = False, None
+        for st, hold in ((self.st["pump"], "pause"), (self.st["dhwc"], "hold")):
+            st[hold], st["owned"] = None, False
+        lr = b.get("learned") or {}
+        for k, v in (lr.get("levers") or {}).items():
+            lev = self.st["levers"].get(k)
+            if lev and lev["status"] not in ("broken", "not_needed"):
+                lev.update(value=v, trial=None, status="accepted" if v else "untested")
+        self.st["curve"] = {k: dict(x) for k, x in (lr.get("curve") or {}).items()}
+        self.st["cfit"]["pts"] = lr.get("pts")
+        self.st["summer"]["value"] = lr.get("summer")
+        self.st["best"] = None
+        if self.st["phase"] != "baseline":
+            self.st["round"] = {"n": 1, "tried": [], "improved": False}
+            self.st["phase"] = "levers"
+        self.st["job"] = {"t": now.isoformat(), "name": b["name"], "tries": {},
+                          "vals": {e: x["v"] for e, x in b["items"].items() if e.split(".", 1)[1] not in skip}}
+        self.log(now, f"Obnovuje se nastavení ze zálohy: {b['name']} (režim Jen měřit)", "safety")
+        return True
 
     def restore_originals(self, now: datetime) -> None:
         """Vrátí původní nastavení TČ a přejde do režimu Jen měřit (učení zůstává uložené)."""
         self.mode = MODE_MEASURE
         self.st["restore"] = bool(self.st["originals"])
-        self.st["pending"] = None
-        if self.st["exp"]:
-            self.st["levers"][self.st["exp"]["lever"]]["status"] = "untested"
-            self.st["exp"] = None
+        self._cancel(now)
         self.log(now, "Obnovuje se původní nastavení TČ, režim Jen měřit", "safety")
 
     def restored(self) -> None:
@@ -228,11 +351,14 @@ class Optimizer:
                 o["summer_temp"] = vals["summer_temp"]
             if o.get("w_hi") is None and vals.get("w_hi") is not None and vals.get("w_lo") is not None:
                 o["w_hi"], o["w_lo"] = vals["w_hi"], vals["w_lo"]
+                o["o_lo"], o["o_hi"] = vals.get("o_lo"), vals.get("o_hi")
                 self.log(now, f"Uložena původní ekvitermní křivka: voda {vals['w_hi']:.0f} / {vals['w_lo']:.0f} °C")
+            if o.get("o_lo") is None and vals.get("o_lo") is not None and not (self.st["cfit"]["pts"] or [])[2:]:
+                o["o_lo"], o["o_hi"] = vals["o_lo"], vals.get("o_hi")     # starší verze venkovní body neukládala ani neměnila
             return True
         if vals.get("korekce") is None or vals.get("night") is None:
             return False
-        self.st["originals"] = {k: vals.get(k) for k in ("korekce", "night", "night_from", "night_to", "w_hi", "w_lo", "summer_temp")}
+        self.st["originals"] = {k: vals.get(k) for k in ("korekce", "night", "night_from", "night_to", "w_hi", "w_lo", "o_lo", "o_hi", "summer_temp")}
         self.log(now, "Uloženo původní nastavení: korekce {korekce}, noční režim {n} ({night_from}–{night_to})".format(
             n="zapnut" if vals.get("night") else "vypnut", **self.st["originals"]))
         return True
@@ -253,9 +379,13 @@ class Optimizer:
         self.st["pending"] = None
         self.log(now, f"Zamítnuto: {p['title']}", "rejected")
         if p["kind"] == "start_exp":
-            self.st["levers"][p["data"]["lever"]]["status"] = "skipped"
+            self._tried(p["data"]["lever"], p["data"].get("value", 1))
+            self._settle_lever(p["data"]["lever"], "skipped")
+        elif p["kind"] == "resp":
+            self.st["resp"]["status"] = "skipped"
         elif p["kind"] == "accept_lever":
-            self.st["levers"][p["data"]["lever"]]["status"] = "rejected"
+            self._settle_lever(p["data"]["lever"], "rejected")
+            self._step_used(False, "zamítnuto")
             self._next_phase(now)
         elif p["kind"] == "summer":
             self.st["summer"]["t"] = now.isoformat()
@@ -299,27 +429,40 @@ class Optimizer:
     def _apply(self, kind: str, data: dict, now: datetime) -> None:
         if kind == "start_exp":
             lever = data["lever"]
-            self.st["levers"][lever]["status"] = "testing"
-            self.st["exp"] = {"lever": lever, "start": now.isoformat(), "date": self.ldate(now)}
+            value = data.get("value", self._first(lever))
+            self.st["levers"][lever].update(status="testing", trial=value)
+            self._tried(lever, value)
+            self.st["exp"] = {"lever": lever, "value": value, "start": now.isoformat(), "date": self.ldate(now)}
             self.st["phase"] = f"exp_{lever}"
-            self.log(now, f"Začíná test: {LEVERS[lever]} (střídají se dny se zkouškou a bez ní)", "experiment")
+            name = lever_label(lever, value, data.get("set"))
+            self._step_open(now, "lever", name, lever)
+            self.log(now, f"Změna č. {self.st['step_seq']} – začíná zkouška: {name} (střídají se dny se změnou a bez ní)", "experiment")
+        elif kind == "resp":
+            self.st["resp"].update(status="running", stage="wait", t0=now.isoformat())
+            self.log(now, "Začíná měření odezvy domu: až se podlaha zastaví, nechá se stát, dokud dům neklesne o 0,2 °C", "experiment")
         elif kind == "accept_lever":
-            self.st["levers"][data["lever"]]["status"] = "accepted"
-            self.log(now, f"{LEVERS[data['lever']]}: používá se trvale", "experiment")
+            lev = self.st["levers"][data["lever"]]
+            lev["value"] = lev["trial"] if lev.get("trial") is not None else lev["value"]
+            self._settle_lever(data["lever"], "rejected")
+            self._step_used(True, "používá se")
+            self.st["kept"] = [k for k in self.st["kept"] if k != data["lever"]] + [data["lever"]]
+            self.st["trips"] = []
+            self.st["round"]["improved"] = True
+            self.log(now, f"{lever_label(data['lever'], lev['value'], data.get('set'))}: používá se trvale", "experiment")
             self._next_phase(now)
         elif kind == "curve_fit":
             old = tuple(data["old"])
-            new = (old[0], data["w_hi"], old[2], data["w_lo"])
+            new = (data.get("o_lo", old[0]), data["w_hi"], data.get("o_hi", old[2]), data["w_lo"])
             for name, b in self.st["curve"].items():
                 x = BAND_X[name]
                 b["base"] = int(round(curve_line(old, x) + b["base"] - curve_line(new, x)))
             cf = self.st["cfit"]
             cf["sig"] = [list(x) for x in sorted((n, b["base"]) for n, b in self.st["curve"].items()
                                                  if b["state"] == "found")]
-            cf.update(pts=[data["w_hi"], data["w_lo"]], t=now.isoformat(),
+            cf.update(pts=[new[1], new[3], new[0], new[2]], t=now.isoformat(),
                       result={"t": now.isoformat(), "old": list(old), "new": list(new), "slope": data["slope"]})
-            self.log(now, f"Ekvitermní křivka: voda při {old[0]:.0f} °C {old[1]:.0f} → {data['w_hi']} °C, při "
-                          f"{old[2]:.0f} °C {old[3]:.0f} → {data['w_lo']} °C (korekce pásem přepočtena)", "curve")
+            self.log(now, f"Ekvitermní křivka: venku {old[0]:.0f} °C / voda {old[1]:.0f} °C → {new[0]:.0f} / {new[1]:.0f}, "
+                          f"venku {old[2]:.0f} °C / voda {old[3]:.0f} °C → {new[2]:.0f} / {new[3]:.0f} (korekce pásem přepočtena)", "curve")
         elif kind == "summer":
             sm = self.st["summer"]
             old = sm["value"] if sm["value"] is not None else data["old"]
@@ -331,17 +474,25 @@ class Optimizer:
             b["since"] = now.isoformat()
             if data["delta"] < 0:
                 b["state"] = "descending"
+            self._step_open(now, "water", f"Teplota vody {data['delta']:+d} °C (pásmo {data['band']})", data["band"])
+            self.st["steps"][-1]["ref"] = self.st["water_ref"]
             self.log(now, f"Teplota vody v pásmu {data['band']}: korekce {b['base'] - data['delta']:+d} → "
                           f"{b['base']:+d} °C", "curve")
 
     # ------------------------------------------------------------ hlavní krok
     def tick(self, now: datetime, tr: Tracker, vals: dict) -> dict | None:
         """Vyhodnotí stav a vrátí požadované hodnoty ovládaných entit (nebo None = nic neměnit)."""
+        if not self.st["enabled"]:
+            self.status_text = "Optimalizace je vypnutá"
+            return self._disabled(vals)
         if self.st["baseline_start"] is None:
             self.st["baseline_start"] = now.isoformat()
-        night_obs.observe(self._night(), now, self.tz, vals)
+        night_obs.observe(self._night(), now, self._plc_tz(now), vals)
         self._verify_curve(vals)
         dhw_obs.observe(self.st["dhw"], now, self.tz, vals)
+        own = tr.last_hours(now, 24)                # vlastní průměr venkovní teploty, jen když jsou data za celý den
+        dyn_obs.observe(self.st["dyn"], now, self.tz, vals, tr.an_on,
+                        own["out_sum"] / own["out_n"] if own["out_n"] > 22 * 3600 else None)
         self._summer_observe(now, vals)
         out24 = tr.out_avg(now)
         if self.mode == MODE_MEASURE:
@@ -350,13 +501,9 @@ class Optimizer:
             out: dict[str, Any] = {}
             if self.st["restore"] and self.st["originals"]:
                 out = {k: v for k, v in self.st["originals"].items() if v is not None}
-            p = self.st["pump"]
-            if p["owned"]:                      # topení vypnula integrace → zapnout zpět
-                p["pause"] = None
-                if vals.get("heat"):
-                    p["owned"] = False
-                else:
-                    out["heat"] = True
+            out.update(self._release_switches(vals))         # topení / TUV vypnuté integrací → zapnout zpět
+            if self.st["resp"]["status"] == "running":
+                self.st["resp"].update(status="untested", stage=None)
             return out or None
         if not self.capture_originals(vals, now):
             self.status_text = "Čekám na hodnoty z TČ"
@@ -365,7 +512,7 @@ class Optimizer:
         self._guards(now, tr, vals, out24)
         if not self.safe(now):
             self._strategy(now, tr, vals, out24)
-            if not self.st["pending"]:
+            if not self.st["pending"] and self.st["resp"]["status"] != "running":
                 self._summer(now, tr, vals)
         desired = self._desired(now, tr, vals, out24)
         self.status_text = self._status(now)
@@ -395,6 +542,12 @@ class Optimizer:
             if now - tr.run["t0"] > timedelta(hours=2) and vals["tank"] < vals["target"] - 3:
                 self.st["cap_block_date"] = self.ldate(now)
                 self.log(now, "Pojistka: s omezeným výkonem se nádrž 2 h nenahřála → omezení dnes vypnuto", "safety")
+                slow = self.st["cap_slow"] = [d for d in self.st["cap_slow"]
+                                              if now - datetime.fromisoformat(d) < timedelta(days=10)] + [now.isoformat()]
+                if len(slow) >= 3 and out24 is not None:
+                    self.st["cap_slow"] = []
+                    self.st["cap_min_out"] = new = min(10.0, max(self.cap_min_out(), out24) + 1.0)
+                    self.log(now, f"Omezený výkon opakovaně nestačí → příště až nad {new:.0f} °C venku", "safety")
         self._night_check(now, vals, cap_on, self._cap_wanted(now, out24))
 
     # ------------------------------------------------------------ noční režim: jak se spouští
@@ -406,7 +559,7 @@ class Optimizer:
 
     def _next_slot(self, now: datetime) -> datetime:
         """Nejbližší čas po 30 min (aspoň 5 min od teď) – nový čas OD pro spuštění hranou."""
-        lt = now.astimezone(self.tz) + timedelta(minutes=5)
+        lt = now.astimezone(self._plc_tz(now)) + timedelta(minutes=5)
         base = lt.replace(minute=0, second=0, microsecond=0)
         return base + timedelta(minutes=30 if lt.minute < 30 else 60)
 
@@ -417,7 +570,7 @@ class Optimizer:
             n["slot"] = n["applied"] = n["want"] = None
             if n["off_needs_do"] and vals.get("night_active"):
                 if not n.get("off_slot"):
-                    n["off_slot"] = self._next_slot(now).astimezone(self.tz).strftime("%H:%M")
+                    n["off_slot"] = self._next_slot(now).astimezone(self._plc_tz(now)).strftime("%H:%M")
                 return (vals.get("night_from") or NIGHT_FROM, n["off_slot"])
             n["off_slot"] = None
             return None
@@ -425,7 +578,7 @@ class Optimizer:
             if not n["slot"]:
                 n["slot"] = self._next_slot(now).isoformat()
                 n["applied"] = None
-            s = datetime.fromisoformat(n["slot"]).astimezone(self.tz)
+            s = datetime.fromisoformat(n["slot"]).astimezone(self._plc_tz(now))
             want = (s.strftime("%H:%M"), (s - timedelta(minutes=30)).strftime("%H:%M"))
         else:
             want = (NIGHT_FROM, NIGHT_TO)
@@ -473,15 +626,19 @@ class Optimizer:
             self.log(now, "Noční režim se v čase OD nespustil, zkouším to ještě jednou", "experiment")
             return
         n["stage"] = "broken"
-        self.st["levers"]["cap"]["status"] = "broken"
+        self.st["levers"]["cap"].update(status="broken", value=0, trial=None)
         if self.st["exp"] and self.st["exp"]["lever"] == "cap":
-            self.st["exp"] = None
+            self._step_close(now, None, "noční režim nejde spustit", used=False)
             self._next_phase(now)
         self.log(now, "Noční režim TČ se nepodařilo spustit (ani v okně, ani časem OD) → omezení výkonu "
                       "nepoužívám", "safety")
 
+    def _plc_tz(self, now: datetime) -> timezone:
+        """Čas podle hodin PLC (můžou jít jinak než HA, třeba o hodinu kvůli letnímu času)."""
+        return timezone((now.astimezone(self.tz).utcoffset() or timedelta()) + timedelta(minutes=dyn_obs.clock_offset(self.st["dyn"])))
+
     def _in_gap(self, now: datetime) -> bool:
-        lt = now.astimezone(self.tz)
+        lt = now.astimezone(self._plc_tz(now))
         return lt.hour == 23 and lt.minute >= 25 or lt.hour == 0 and lt.minute < 5
 
     def _trip(self, now: datetime, why: str, raise_curve: bool, out24: float | None) -> None:
@@ -498,18 +655,210 @@ class Optimizer:
                 b["state"] = "found"
                 b["since"] = now.isoformat()
                 msg += f", teplota vody v pásmu {band_of(out24)} +1 °C"
+                if self._step_running("water"):
+                    self._step_close(now, None, "dům nedržel teplotu, vráceno", used=False)
         self.log(now, msg, "safety")
+        self._back_off(now)
+
+    def _back_off(self, now: datetime) -> None:
+        """Dům dvakrát za týden nedržel teplotu → skončit zkoušku topení, jinak ubrat naposledy přijatou úpravu topení."""
+        trips = self.st["trips"] = [t for t in self.st["trips"]
+                                    if now - datetime.fromisoformat(t) < timedelta(days=7)] + [now.isoformat()]
+        if len(trips) < 2:
+            return
+        e = self.st["exp"]
+        if e and e["lever"] in score.HEAT_LEVERS:
+            self.st["trips"] = []
+            self._step_close(now, None, "vráceno: dům nedržel teplotu", used=False)
+            self._settle_lever(e["lever"], "rejected")
+            self._next_phase(now)
+            self.log(now, "Dům během zkoušky opakovaně nedržel teplotu → zkouška končí, vrací se předchozí nastavení", "safety")
+            return
+        for k in reversed(self.st["kept"]):
+            lev = self.st["levers"].get(k)
+            if not lev or not lev["value"] or lev["status"] != "accepted":
+                continue
+            self.st["trips"] = []
+            old = lever_label(k, int(lev["value"]))
+            self.st["failed"].append([k, int(lev["value"])])
+            lev["value"] = int(lev["value"]) - 1
+            lev["status"] = "accepted" if lev["value"] else "rejected"
+            for s in reversed(self.st["steps"]):
+                if s["key"] == k and s["used"]:
+                    s.update(used=False, note="vráceno: při trvalém používání dům nedržel teplotu")
+                    break
+            self.st["best"] = None
+            self.log(now, f"Dům opakovaně nedržel teplotu → {old} se vrací na: {lever_label(k, lev['value'])}", "safety")
+            return
 
     # ------------------------------------------------------------ strategie
+    # ------------------------------------------------------------ zkoušky jednotlivých úprav
+    def _first(self, lever: str) -> int:
+        return max(1, min(LEVER_MAX["hyst"], int(self.c(CONF_HYST)))) if lever == "hyst" else 1
+
+    def _value(self, lever: str, now: datetime) -> int:
+        """Hodnota úpravy, která má platit teď (během zkoušky podle toho, jestli je den se změnou)."""
+        lev = self.st["levers"][lever]
+        if lev["status"] in ("broken", "not_needed"):
+            return 0
+        # u TUV se den se změnou střídá až po skončeném ohřevu, jinak by se odložený ohřev započítal do dne bez změny
+        if lev["status"] == "testing" and self.st["exp"] and (self.st["dhwc"]["arm"] if lever == "dhw" else self.exp_arm(now)) == "test":
+            return int(lev["trial"] if lev.get("trial") is not None else self._first(lever))
+        if lev["status"] == "accepted" and not lev.get("value"):
+            return self._first(lever)
+        return int(lev.get("value") or 0)
+
+    def _settle_lever(self, lever: str, off: str) -> None:
+        lev = self.st["levers"][lever]
+        lev.update(status="accepted" if lev["value"] else off, trial=None)
+
+    def _tried(self, lever: str, value: int) -> None:
+        self.st["round"]["tried"].append([lever, value])
+
+    def _candidate(self, now: datetime, vals: dict) -> tuple[str, int] | None:
+        """Další krok, který se v tomto kole ještě nezkoušel: o stupeň víc, jinak o stupeň míň."""
+        tried = self.st["round"]["tried"] + self.st["failed"]
+        for k in LEVER_ORDER:
+            lev = self.st["levers"][k]
+            v = int(lev["value"] or 0)
+            if lev["status"] in ("broken", "not_needed", "waiting"):
+                continue
+            if k == "pump" and vals.get("heat") is None or k == "dhw" and not self._dhw_ready(now, vals):
+                continue
+            up = self._first(k) if v == 0 else v + 1
+            opts = [up] if up <= LEVER_MAX[k] else []
+            if v == 0 and k == "hyst" and up > 1 and [k, up] in tried:
+                opts.append(1)                       # širší nepomohla, zkusit užší
+            if v > 0 and self.st["round"]["n"] > 1:
+                opts.append(v - 1)                   # ověřit, že je úprava pořád k něčemu
+            for o in opts:
+                if [k, o] not in tried:
+                    return k, o
+        return None
+
+    def _dhw_ready(self, now: datetime, vals: dict) -> bool:
+        """Ohřev TUV se smí odkládat, až je z dat jasné, kdy běží ochrana proti legionele (aby se neblokovala)."""
+        d = self.st["dhw"]
+        if vals.get("dhw_on") is None or vals.get("dhw_temp") is None or not vals.get("dhw_set"):
+            return False
+        if vals["dhw_set"] < DHW_FLOOR + 3:
+            return False
+        return bool(d.get("legio")) or bool(d.get("first") and now - datetime.fromisoformat(d["first"]) >= timedelta(days=10))
+
+    def _expect(self, lever: str, value: int, tr: Tracker, now: datetime) -> str:
+        """Odhad z vlastních měření, co změna nejspíš přinese."""
+        s = tr.an_stats(now, 72)
+        if lever == "hyst" and s["on_diff"] is not None and s["off_diff"] is not None and s["off_diff"] - s["on_diff"] > 1:
+            w = s["off_diff"] - s["on_diff"]
+            new = max(1.0, w + 2 * (value - int(self.st["levers"]["hyst"]["value"] or 0)))
+            return (f"Nádrž teď kmitá asi o {w:.1f} °C, se změnou by to bylo asi {new:.1f} °C, tedy ohřevů AN "
+                    f"přibližně {score.pct(w / new - 1)}. ").replace(".", ",", 2)
+        if lever == "cap" and value and s["run"]:
+            return f"Jeden ohřev AN teď trvá asi {s['run']:.0f} min; s menším výkonem poběží TČ déle v kuse a účinněji. "
+        if lever == "dhw" and value:
+            d = dhw_obs.stats(self.st["dhw"], now)
+            if d.get("per_day"):
+                return (f"TUV se teď ohřívá {d['per_day']:.1f}× denně. ".replace(".", ",", 1)
+                        + "Požadovaná teplota se nemění, jen se ohřev začne později. ")
+        return ""
+
+    # ------------------------------------------------------------ záznam změn
+    def _config(self) -> dict:
+        """Nastavení platné při změně (pro historii)."""
+        return {"levers": {k: int(v["value"] or 0) for k, v in self.st["levers"].items()},
+                "curve": {k: b["base"] for k, b in self.st["curve"].items()}, "pts": self.st["cfit"]["pts"]}
+
+    def _step_running(self, kind: str | None = None) -> dict | None:
+        s = self.st["steps"][-1] if self.st["steps"] else None
+        return s if s and s["state"] == "running" and (kind is None or s["kind"] == kind) else None
+
+    def _step_open(self, now: datetime, kind: str, title: str, key: str) -> None:
+        r = self._step_running()
+        if r:                                        # snížení vody platí dál, jen se nestihlo vyhodnotit
+            self._step_close(now, None, "nevyhodnoceno (změnilo se počasí)", used=r["kind"] == "water")
+        self.st["step_seq"] += 1
+        self.st["steps"] = (self.st["steps"] + [{
+            "id": self.st["step_seq"], "kind": kind, "key": key, "title": title, "round": self.st["round"]["n"],
+            "start": now.isoformat(), "end": None, "state": "running", "m": None, "ref": None, "res": None,
+            "used": None, "note": "", "vs_prev": None, "config": self._config()}])[-200:]
+
+    def _step_close(self, now: datetime, m: dict | None, note: str, used: bool | None, ref: dict | None = None,
+                    res: dict | None = None) -> None:
+        s = self._step_running()
+        if not s:
+            return
+        s.update(end=now.isoformat(), state="done", m=m, note=note, used=used, res=res)
+        if ref:
+            s["ref"] = ref
+        prev = next((p for p in reversed(self.st["steps"][:-1]) if p.get("m")), None)
+        if m and prev:
+            ch = score.changes(m, prev["m"], same_heat=True)
+            s["vs_prev"] = {"id": prev["id"], "better": score.describe(ch, True), "worse": score.describe(ch, False)}
+
+    def _step_used(self, used: bool, note: str) -> None:
+        if self.st["steps"]:
+            self.st["steps"][-1].update(used=used, note=note)
+
+    def exp_metrics(self, now: datetime, tr: Tracker) -> dict | None:
+        """Průběžné hodnoty běžící zkoušky (dny se změnou)."""
+        e = self.st["exp"]
+        if not e:
+            return None
+        s = summarize(tr.profile_bucket(f"{e['lever']}_test", datetime.fromisoformat(e["start"]), now))
+        return score.metrics(s) if s["hours"] >= 6 else None
+
+    @staticmethod
+    def _why_not(res: dict) -> str:
+        """Proč se zkoušená změna nenechala (do tabulky a historie)."""
+        g, se, de = res["gain"], res.get("se"), (res.get("changes") or {}).get("e")
+        if g is None:
+            return "vráceno: málo dat"
+        if not res["comfort"]:
+            return "vráceno: v domě chladněji"
+        if res.get("short"):
+            return "vráceno: TČ by nestačilo dům vytopit"
+        if res.get("biv"):
+            return "vráceno: častěji elektrokotel"
+        if de is not None and de > score.MAX_E_WORSE:
+            return "vráceno: vyšší spotřeba"
+        if g >= score.MIN_GAIN and se is not None and g < se:
+            return "vráceno: výsledek je nejistý"
+        return "vráceno: přínos je příliš malý" if g > 0 else "vráceno: nepomohlo"
+
+    def _exp_se(self, now: datetime, tr: Tracker, start: datetime, lever: str) -> float | None:
+        """Nejistota výsledku zkoušky z dvojic po sobě jdoucích dnů se změnou a bez ní."""
+        arms: dict[str, dict[str, dict]] = {"test": {}, "ctrl": {}}
+        for k in tr.hour_keys(start, now):
+            b = tr.hours[k]
+            for a, days in arms.items():
+                if b["s"] > 0 and b["prof"].get(f"{lever}_{a}", 0.0) >= 0.9 * b["s"]:
+                    days[k[:10]] = merge(days.get(k[:10], new_bucket()), b)
+        full = [[b for _, b in sorted(days.items()) if b["s"] >= 6 * 3600] for days in arms.values()]
+        return score.uncertainty(list(zip(*full)), lever)
+
     def _next_phase(self, now: datetime) -> None:
         self.st["exp"] = None
-        for k in LEVER_ORDER:
-            if self.st["levers"][k]["status"] in ("untested", "awaiting"):
+        self.st["phase"] = "levers"
+
+    def _round_done(self, now: datetime) -> None:
+        """V pásmu je naladěno: další kolo, nebo je nalezené nejlepší nastavení."""
+        r = self.st["round"]
+        if self.st["best"]:
+            if now - datetime.fromisoformat(self.st["best"]["t"]) >= RECHECK:
+                self.st["best"], self.st["failed"] = None, []
+                self.st["round"] = {"n": 2, "tried": [], "improved": False}
                 self.st["phase"] = "levers"
-                return
-        if self.st["phase"] != "curve":
-            self.st["phase"] = "curve"
-            self.log(now, "Začíná ladění teploty vody (ekvitermní křivky) podle pásem venkovní teploty", "curve")
+                self.log(now, "Nejlepší nastavení se po čase znovu prověří", "experiment")
+            return
+        if r["improved"] and r["n"] < MAX_ROUNDS:
+            self.st["round"] = {"n": r["n"] + 1, "tried": [], "improved": False}
+            self.st["phase"] = "levers"
+            self.log(now, f"Kolo {r['n']} přineslo změny → začíná kolo {r['n'] + 1} (úpravy se navzájem ovlivňují)", "experiment")
+            return
+        self.st["best"] = {"t": now.isoformat(), "round": r["n"], "config": self._config()}
+        used = [lever_label(k, v) for k, v in self.st["best"]["config"]["levers"].items() if v]
+        self.log(now, f"Nalezeno nejlepší nastavení (kolo {r['n']}): {', '.join(used) or 'bez úprav spínání'}, teplota vody podle "
+                      f"naučených pásem. Dál se hlídá a po {RECHECK.days} dnech se znovu prověří", "experiment")
 
     def _strategy(self, now: datetime, tr: Tracker, vals: dict, out24: float | None) -> None:
         ph = self.st["phase"]
@@ -521,42 +870,58 @@ class Optimizer:
                 per_day = base["starts_h"] / max(1.0, base["hours"] / 24)
                 self.log(now, f"Výchozí stav změřen ({days} dní): {per_day:.0f} startů TČ za den na topení, "
                               f"průměrný běh {base['run_h_avg'] or 0:.0f} min", "baseline")
+                self.st["baseline_m"] = score.metrics(base)
                 if per_day <= 10:
-                    for k in TC_LEVERS:
+                    for k in ("cap", "hyst"):
                         self.st["levers"][k]["status"] = "not_needed"
-                    self.log(now, "TČ nestartuje často, testy omezení spínání TČ nejsou potřeba")
+                    self.log(now, "TČ nestartuje často, zkoušky omezení spínání TČ nejsou potřeba")
                 pump_day = (base["pump_starts"] or 0) / max(1.0, base["hours"] / 24)
                 if pump_day <= 12:
                     self.st["levers"]["pump"]["status"] = "not_needed"
-                    self.log(now, f"Čerpadlo podlahy spíná jen {pump_day:.0f}× denně, test pauz není potřeba")
+                    self.log(now, f"Čerpadlo podlahy spíná jen {pump_day:.0f}× denně, zkouška pauz není potřeba")
+                if (self.st["baseline_m"]["tuv"] or 0) <= 1.5:
+                    self.st["levers"]["dhw"]["status"] = "not_needed"
                 self._next_phase(now)
             return
         if ph == "levers":
             for k in LEVER_ORDER:
                 lev = self.st["levers"][k]
                 if lev["status"] == "awaiting":
-                    self._propose(now, "accept_lever", f"Používat trvale: {LEVERS[k]}",
-                                  f"Výsledek testu: {(lev['result'] or {}).get('reason', '')}.", {"lever": k})
+                    self._propose(now, "accept_lever", f"Používat trvale: {lever_label(k, lev['trial'] or 0, vals.get('dhw_set'))}",
+                                  f"Výsledek zkoušky: {(lev['result'] or {}).get('reason', '')}.", {"lever": k, "set": vals.get("dhw_set")})
                     return
-            if self.st["levers"]["pump"]["status"] == "untested" and vals.get("heat") is None:
-                self.st["levers"]["pump"]["status"] = "skipped"
-                self.log(now, "Test pauz čerpadla vynechán: chybí vypínač Topení")
-            for k in LEVER_ORDER:
-                if self.st["levers"][k]["status"] == "untested":
-                    self._propose(now, "start_exp", f"Vyzkoušet: {LEVERS[k]}",
-                                  "Několik dní se budou střídat dny se zkouškou a bez ní, pak se výsledky porovnají.",
-                                  {"lever": k})
-                    return
-            self._next_phase(now)
+            rs = self.st["resp"]
+            if rs["status"] == "running":
+                return
+            if (rs["status"] == "untested" and vals.get("heat") and not vals.get("summer_active")
+                    and out24 is not None and -5 <= out24 <= 12):
+                self._propose(now, "resp", "Změřit odezvu domu",
+                              "Jednou se nechá podlaha stát, dokud dům neklesne o 0,2 °C (nejdéle 10 h), pak se topení zase zapne. "
+                              "Tím se zjistí, za jak dlouho dům začne chladnout a za jak dlouho se znovu ohřeje.", {})
+                return
+            c = self._candidate(now, vals)
+            if c:
+                k, v = c
+                self._propose(now, "start_exp", f"Vyzkoušet: {lever_label(k, v, vals.get('dhw_set'))}",
+                              self._expect(k, v, tr, now) + "Několik dní se budou střídat dny se změnou a bez ní, pak se porovnají.",
+                              {"lever": k, "value": v, "set": vals.get("dhw_set")})
+                return
+            self.st["phase"] = "curve"
+            for b in self.st["curve"].values():          # úpravy se mohly změnit: pásma znovu prověřit
+                if b["state"] == "found" and self.st["round"]["improved"]:
+                    b["recheck"] = True
+                b["since"] = now.isoformat()             # dny předchozích zkoušek do hodnocení vody nepatří
+            self.st["curve_t"] = now.isoformat()
+            self.log(now, "Začíná ladění teploty vody (ekvitermní křivky) podle pásem venkovní teploty", "curve")
             return
         if ph.startswith("exp_") and self.st["exp"]:
-            self._evaluate_exp(now, tr)
+            self._evaluate_exp(now, tr, vals)
             return
         if ph == "curve":
             lev = self.st["levers"]["cap"]
             if lev["status"] == "waiting" and out24 is not None and out24 >= self.cap_min_out() + 1:
                 self._propose(now, "start_exp", f"Vyzkoušet: {LEVERS['cap']}",
-                              "Oteplilo se, dá se dokončit odložený test.", {"lever": "cap"})
+                              "Oteplilo se, dá se dokončit odložená zkouška.", {"lever": "cap", "value": 1})
                 if self.st["exp"] or self.st["pending"]:
                     return
             self._curve(now, tr, vals, out24)
@@ -575,17 +940,21 @@ class Optimizer:
         e = self.st["exp"]
         if not e:
             return None
-        idx = (datetime.strptime(self.ldate(now), "%Y-%m-%d") - datetime.strptime(e["date"], "%Y-%m-%d")).days
-        return "test" if idx % 2 == 0 else "ctrl"
+        block = DHW_BLOCK if e["lever"] == "dhw" else 1
+        return "test" if self._exp_day(now) // block % 2 == 0 else "ctrl"
 
-    def _evaluate_exp(self, now: datetime, tr: Tracker) -> None:
+    def _exp_day(self, now: datetime) -> int:
+        return (datetime.strptime(self.ldate(now), "%Y-%m-%d") - datetime.strptime(self.st["exp"]["date"], "%Y-%m-%d")).days
+
+    def _evaluate_exp(self, now: datetime, tr: Tracker, vals: dict) -> None:
         e = self.st["exp"]
         lever = e["lever"]
         start = datetime.fromisoformat(e["start"])
         if lever == "cap" and now - start > timedelta(days=4):
             used = tr.profile_bucket("cap_test", start, now)["s"] + tr.profile_bucket("cap_ctrl", start, now)["s"]
             if used < 24 * 3600:
-                self.st["levers"]["cap"]["status"] = "waiting"
+                self._settle_lever("cap", "waiting")
+                self._step_close(now, None, "odloženo, venku je moc zima", used=False)
                 self.log(now, "Test omezení výkonu odložen: venku je pod "
                               f"{self.cap_min_out():.0f} °C, zkusí se, až se oteplí", "experiment")
                 self._next_phase(now)
@@ -594,21 +963,46 @@ class Optimizer:
         c = summarize(tr.profile_bucket(f"{lever}_ctrl", start, now))
         need = self.c(CONF_EXP_HOURS)
         timeout = now - start > timedelta(days=EXP_MAX_DAYS)
-        enough = t["hours"] >= need and c["hours"] >= need and t["dd"] >= need / 24 * 2 and c["dd"] >= need / 24 * 2
-        if not enough and not timeout:
+        if lever == "dhw" and self._exp_day(now) % DHW_BLOCK and not timeout:
+            return                                           # ohřevy TUV se hodnotí jen z celých dnů
+
+        def enough(h: float) -> bool:
+            return t["hours"] >= h and c["hours"] >= h and t["dd"] >= h / 24 * 2 and c["dd"] >= h / 24 * 2
+        if not enough(min(need, 48)) and not timeout:
             return
-        res = verdict(t, c, lever)
-        res["t"] = now.isoformat()
-        self.st["levers"][lever]["result"] = res
+        m, ref = score.metrics(t), score.metrics(c)
+        res = score.evaluate(m, ref, lever)
+        # rozhodnout, až když je výsledek zřetelně větší než náhodné rozdíly mezi dny; nejdéle 2× plánovaná doba
+        se = res["se"] = self._exp_se(now, tr, start, lever)
+        g, last = res["gain"], enough(2 * need) or timeout
+        if g is not None and not last:
+            if se is None:
+                return
+            k = 1.65 if enough(need) else 2.6
+            sure = g - k * se >= (0.0 if enough(need) else score.MIN_GAIN) if g >= score.MIN_GAIN else g + k * se < score.MIN_GAIN
+            if not sure and (res["comfort"] or not enough(need)):
+                return
+        elif not last:
+            return
+        if res["accept"] and se is not None and g < se:
+            res.update(accept=False, reason=res["reason"] + "; rozdíl je menší než náhodné výkyvy mezi dny")
+        value = e.get("value", 1)
+        res.update(t=now.isoformat(), test=m, ctrl=ref, value=value)
+        lev = self.st["levers"][lever]
+        name = lever_label(lever, value, vals.get("dhw_set"))
+        self._step_close(now, m, "čeká na schválení" if res["accept"] else self._why_not(res), used=False, ref=ref, res=res)
+        lev["result"] = res
         if res["accept"]:
             self.st["exp"] = None
             self.st["phase"] = "levers"
-            self.st["levers"][lever]["status"] = "awaiting"     # dokud se neschválí, nepoužívá se
-            self._propose(now, "accept_lever", f"Používat trvale: {LEVERS[lever]}",
-                          f"Výsledek testu: {res['reason']}.", {"lever": lever})
+            lev["status"] = "awaiting"                   # dokud se neschválí, nepoužívá se
+            self._propose(now, "accept_lever", f"Používat trvale: {name}",
+                          f"Výsledek zkoušky: {res['reason']}.", {"lever": lever, "set": vals.get("dhw_set")})
         else:
-            self.st["levers"][lever]["status"] = "rejected"
-            self.log(now, f"Test {LEVERS[lever]}: nepomohlo ({res['reason']}) → nepoužívá se", "experiment")
+            self._settle_lever(lever, "rejected")
+            if not res["comfort"] or res.get("short") or res.get("biv"):
+                self.st["failed"].append([lever, value])   # ochladila dům: v dalších kolech už ne, až při prověření
+            self.log(now, f"Zkouška „{name}“ nepomohla ({res['reason']}) → vrací se předchozí nastavení", "experiment")
             self._next_phase(now)
 
     # ------------------------------------------------------------ ladění křivky
@@ -620,7 +1014,15 @@ class Optimizer:
         name = band_of(out24)
         b = self._band(name, now)
         since = datetime.fromisoformat(b["since"])
-        period = timedelta(days=self.c(CONF_SETTLE_DAYS))
+        # dům s pomalou odezvou potřebuje mezi změnami vody víc času
+        back = dyn_obs.stats(self.st["dyn"])["back"] or 0
+        period = max(timedelta(days=self.c(CONF_SETTLE_DAYS)), timedelta(minutes=min(3 * back, 6 * 1440)))
+        # ostatní známá pásma se mají doladit taky, ale na počasí, které nepřichází, se nečeká věčně
+        open_ = any(x["state"] != "found" or x.get("recheck") for n, x in self.st["curve"].items() if n != name)
+        waits = open_ and bool(self.st["curve_t"]) and now - datetime.fromisoformat(self.st["curve_t"]) < CURVE_WAIT
+        if b["state"] == "found" and not b.get("recheck") and not self.st["best"] and not self.st["pending"] and not waits:
+            self._round_done(now)
+            return
         if now - since < period:
             return
         w = summarize(tr.window(since + timedelta(hours=24), now))
@@ -629,24 +1031,38 @@ class Optimizer:
         dev, below, duty = w["dev_mean"], w["below_frac"], w["pump_duty"] or 0
         comfort_ok = dev >= -0.1 and below <= 0.08
         at_limit = duty >= 0.95 and dev < -0.05
+        m = score.metrics(w)
+        s = self._step_running("water")
+        if s and s["key"] == name:                       # vyhodnotit předchozí snížení teploty vody
+            good = comfort_ok and not at_limit
+            res = score.evaluate(m, s["ref"]) if s["ref"] else None
+            if res and good:                             # o chlad jde až pod hranicí, která se tu hlídá
+                res["worse"] = [x for x in res["worse"] if x != "v domě chladněji"]
+                res["reason"] = res["reason"].replace(", v domě chladněji", "").replace("; horší: v domě chladněji", "")
+            self._step_close(now, m, "dům drží teplotu, zůstává" if good else "dům nedržel teplotu, vráceno", used=good, res=res)
+            self.st["round"]["improved"] = self.st["round"]["improved"] or good
+        self.st["water_ref"] = m
         if not comfort_ok or at_limit:
             if b["base"] < self.c(CONF_KOR_MAX):
                 b["base"] += 1
-            b["state"] = "found"
+            b["state"], b["recheck"] = "found", False
             b["since"] = now.isoformat()
             self.log(now, f"Pásmo {name}: dům nedržel teplotu (odchylka {dev:+.2f} °C, čerpadlo {duty * 100:.0f} %) "
                           f"→ korekce zpět na {b['base']:+d} °C", "curve")
             return
         if b["state"] == "found":
-            if now - since < timedelta(days=7):
+            if now - since < timedelta(days=7) and not b.get("recheck"):
                 return
             if not (dev >= 0.25 and duty < 0.6):
-                b["since"] = now.isoformat()        # drží, nic neměnit; zkontrolovat za týden
+                b["since"], b["recheck"] = now.isoformat(), False   # drží, nic neměnit; zkontrolovat za týden
+                if self.st["best"]:
+                    self._round_done(now)
                 return
         target = w["target_mean"] if w["target_mean"] is not None else vals.get("target")
         new = b["base"] - 1
         est = None if target is None else min(target + new, target - 1)
         if new < self.c(CONF_KOR_MIN) or (est is not None and est < self.c(CONF_WATER_MIN)):
+            b["recheck"] = False
             if b["state"] != "found":
                 b["state"] = "found"
                 self.log(now, f"Pásmo {name}: dosažena spodní mez teploty vody", "curve")
@@ -734,18 +1150,37 @@ class Optimizer:
         fit = -cov / var
         slope = max(0.15, min(0.8, cur_slope + max(-0.1, min(0.1, fit - cur_slope))))
         lo_min = max(20, int(self.c(CONF_WATER_MIN)))
-        w_lo = int(round(ym - slope * (o_hi - xm)))
-        w_hi = int(round(ym + slope * (xm - o_lo)))
-        w_lo = max(lo_min, int(round(cur_lo)) - 2, min(int(round(cur_lo)) + 2, w_lo))
-        w_hi = min(50, int(round(cur_hi)) + 2, max(int(round(cur_hi)) - 2, w_lo + 1, w_hi))
+        # všechny čtyři body: PLC umí jen celé stupně, proto se hledá kombinace, která naučenou přímku
+        # vystihne nejlépe (posun venkovních bodů dovolí jemnější sklon a správný konec přímky)
+        orig = self.st["originals"] or {}
+        a0, b0 = round(orig.get("o_lo") or o_lo), round(orig.get("o_hi") or o_hi)
+
+        def wish(x: float) -> float:
+            return ym - slope * (x - xm)
+
+        def near(x: int) -> int:                         # nejvýš o 2 °C proti dnešní křivce
+            now_w = int(round(curve_line(pts, x)))
+            return max(now_w - 2, min(now_w + 2, int(round(wish(x)))))
+        best = None
+        for nlo in range(max(a0 - 4, round(o_lo) - 2), min(a0 + 4, round(o_lo) + 2) + 1):
+            for nhi in range(max(b0 - 4, round(o_hi) - 2), min(b0 + 4, round(o_hi) + 2) + 1):
+                lo = max(lo_min, near(nhi))
+                cand = (nlo, min(50, max(lo + 1, near(nlo))), nhi, lo)
+                err = sum((curve_line(cand, x) - y) ** 2 for x, y in pairs) / len(pairs)
+                err += 0.15 * sum((curve_line(cand, x) - wish(x)) ** 2 for x in (-15, 0, 12)) / 3
+                err += 0.02 * (abs(nlo - o_lo) + abs(nhi - o_hi))            # zbytečně neměnit
+                if best is None or err < best[0] - 1e-9:
+                    best = (err, cand)
         cf["t"] = now.isoformat()
-        if w_hi == round(pts[1]) and w_lo == round(pts[3]):
+        if best is None or best[1] == tuple(round(x) for x in pts):
             return False
-        self._propose(now, "curve_fit", f"Upravit ekvitermní křivku: voda {pts[1]:.0f}/{pts[3]:.0f} → {w_hi}/{w_lo} °C",
+        n_lo, w_hi, n_hi, w_lo = best[1]
+        self._propose(now, "curve_fit", f"Upravit ekvitermní křivku (venku/voda): {o_lo:.0f}/{pts[1]:.0f} a {o_hi:.0f}/{pts[3]:.0f} → "
+                                        f"{n_lo}/{w_hi} a {n_hi}/{w_lo} °C",
                       f"Proloženo {len(pairs)} naučenými pásmy venkovní teploty (sklon {slope:.2f} °C vody na 1 °C venku). "
-                      f"Body venkovní teploty {o_lo:.0f} a {o_hi:.0f} °C zůstávají, korekce pásem se přepočte, takže "
+                      "Korekce pásem se přepočte, takže "
                       "v naučených pásmech zůstane teplota vody stejná a nenaučená pásma začnou z lepšího odhadu.",
-                      {"w_hi": w_hi, "w_lo": w_lo, "old": list(pts), "slope": round(slope, 2)})
+                      {"w_hi": w_hi, "w_lo": w_lo, "o_lo": n_lo, "o_hi": n_hi, "old": list(pts), "slope": round(slope, 2)})
         return True
 
     # ------------------------------------------------------------ letní režim
@@ -850,8 +1285,7 @@ class Optimizer:
     def _pump_wanted(self, now: datetime, vals: dict | None = None) -> bool:
         if vals and vals.get("summer_active"):
             return False
-        lev = self.st["levers"]["pump"]["status"]
-        if lev == "testing" and self.exp_arm(now) != "test" or lev not in ("testing", "accepted"):
+        if not self._value("pump", now):
             return False
         return not (self.safe(now) or self.write_limited(now))
 
@@ -871,15 +1305,16 @@ class Optimizer:
                 if h is not None and sp is not None and h < sp:
                     p["fails"] += 1
                     if p["fails"] >= 2:
-                        self.st["levers"]["pump"]["status"] = "broken"
+                        self.st["levers"]["pump"].update(status="broken", value=0, trial=None)
                         if self.st["exp"] and self.st["exp"]["lever"] == "pump":
+                            self._step_close(now, None, "čerpadlo se po pauze nerozběhlo", used=False)
                             self._next_phase(now)
                         self.log(now, "Po zapnutí Topení čerpadlo podlahy nenaběhlo → pauzy čerpadla nepoužívám", "safety")
         wanted = self._pump_wanted(now, vals)
         if p["pause"]:
             start = datetime.fromisoformat(p["pause"])
             cold = h is not None and sp is not None and h <= sp - PUMP_DROP + 1e-6
-            if not wanted or h is None or sp is None or cold or now - start >= PUMP_PAUSE_MAX:
+            if not wanted or h is None or sp is None or cold or now - start >= self._pause_max(now):
                 p["pause"] = None
                 p["resume"] = now.isoformat() if cold else None
                 return True
@@ -894,13 +1329,95 @@ class Optimizer:
             return False
         return None
 
+    def _pause_max(self, now: datetime) -> timedelta:
+        """Nejdelší pauza podlahy; delší stupeň se řídí změřenou odezvou domu."""
+        if self._value("pump", now) < 2:
+            return PUMP_PAUSE_MAX
+        d1 = dyn_obs.stats(self.st["dyn"])["d1"]
+        return timedelta(minutes=max(90, min(240, 0.8 * d1 if d1 else 120)))
+
+    # ------------------------------------------------------------ odezva domu (jednorázové měření)
+    def _resp_step(self, now: datetime, vals: dict) -> bool | None:
+        """Vrátí požadovaný stav vypínače Topení během měření odezvy (None = nesahat)."""
+        r = self.st["resp"]
+        if r["status"] != "running":
+            return None
+        h, sp, heat = vals.get("house"), vals.get("setpoint"), vals.get("heat")
+        p = self.st["pump"]
+        since = now - datetime.fromisoformat(r["t0"])
+        if r["stage"] == "off":
+            if (h is None or sp is None or self.safe(now) or h <= min(r["h0"] - RESP_DROP, sp) + 1e-6
+                    or h <= sp - 0.3 + 1e-6 or since >= RESP_MAX):
+                r.update(stage="on", on=now.isoformat())
+                return True
+            return False
+        if r["stage"] == "on":
+            if not heat:
+                return True
+            p["owned"] = False
+            if (h is not None and sp is not None and h >= sp) or now - datetime.fromisoformat(r["on"]) >= RESP_BACK:
+                r.update(status="done", stage=None)
+                self.log(now, "Měření odezvy domu skončilo", "experiment")
+            return None
+        # čeká se, až se podlaha sama zastaví a dům má požadovanou teplotu
+        if heat and not vals.get("pump") and h is not None and sp is not None and h >= sp and not self.safe(now):
+            r.update(stage="off", t0=now.isoformat(), h0=h)
+            p.update(owned=True, pause=None, resume=None)
+            return False
+        if since > RESP_WAIT:
+            r.update(status="skipped", stage=None)
+        return None
+
+    # ------------------------------------------------------------ méně časté ohřevy TUV
+    def _dhw_step(self, now: datetime, vals: dict) -> bool | None:
+        """Požadovaný stav vypínače ohřevu TUV (None = nesahat). Po ohřevu ho vypne a zapne, až TUV klesne na práh;
+        ohřev pak proběhne normálně na požadovanou teplotu. V den ochrany proti legionele neblokuje."""
+        q = self.st["dhwc"]
+        on, temp, sw, sp = vals.get("dhw"), vals.get("dhw_temp"), vals.get("dhw_on"), vals.get("dhw_set")
+        prev, q["prev"] = q["prev"], on
+        if self.st["exp"] and self.st["exp"]["lever"] == "dhw":
+            if q["arm"] is None or prev and on is False:
+                q["arm"] = self.exp_arm(now)
+        else:
+            q["arm"] = None
+        if sw is None:
+            return None
+        if q["resume"]:
+            if on:
+                q["resume"], q["fails"] = None, 0
+            elif now - datetime.fromisoformat(q["resume"]) > DHW_WAIT:
+                q["resume"] = None
+                q["fails"] += 1
+                if q["fails"] >= 2:
+                    self.st["levers"]["dhw"].update(status="broken", value=0, trial=None)
+                    if self.st["exp"] and self.st["exp"]["lever"] == "dhw":
+                        self._step_close(now, None, "TUV se po zapnutí nezačala ohřívat", used=False)
+                        self._next_phase(now)
+                    self.log(now, "Po zapnutí se TUV nezačala ohřívat → odkládání ohřevu TUV nepoužívám", "safety")
+        lt = now.astimezone(self.tz)
+        wanted = (bool(self._value("dhw", now)) and not self.safe(now) and temp is not None and bool(sp)
+                  and not DHW_WARM[0] <= lt.hour < DHW_WARM[1]
+                  and lt.weekday() not in dhw_obs.legio_weekdays(self.st["dhw"]))
+        if q["hold"]:
+            low = temp is not None and bool(sp) and temp <= dhw_threshold(sp)
+            if not wanted or low or now - datetime.fromisoformat(q["hold"]) >= DHW_HOLD_MAX:
+                q["hold"] = None
+                q["resume"] = now.isoformat() if low else None
+                return True
+            return False
+        if q["owned"]:
+            if sw:
+                q["owned"] = False
+                return None
+            return True
+        if wanted and sw and prev and on is False and temp >= sp - 1.5:
+            q.update(hold=now.isoformat(), owned=True, n=q["n"] + 1)
+            return False
+        return None
+
     # ------------------------------------------------------------ požadované hodnoty
     def _cap_wanted(self, now: datetime, out24: float | None, ignore_safe: bool = False) -> bool:
-        lev = self.st["levers"]["cap"]["status"]
-        if lev == "testing":
-            if self.exp_arm(now) != "test":
-                return False
-        elif lev != "accepted":
+        if not self._value("cap", now):
             return False
         if not ignore_safe and self.safe(now):
             return False
@@ -909,12 +1426,12 @@ class Optimizer:
         return out24 is not None and out24 >= self.cap_min_out()
 
     def _hyst_wanted(self, now: datetime) -> int:
-        lev = self.st["levers"]["hyst"]["status"]
-        if lev == "testing" and self.exp_arm(now) != "test" or lev not in ("testing", "accepted"):
+        v = self._value("hyst", now)
+        if not v:
             return 0
         if self.safe(now) or self.write_limited(now):
             return 0
-        return int(self.c(CONF_HYST))
+        return v
 
     def base_korekce(self, out24: float | None) -> int:
         orig = int(round((self.st["originals"] or {}).get("korekce") or 0))
@@ -932,10 +1449,14 @@ class Optimizer:
         kor = base + (h if heating else -h) if h else base
         d: dict[str, Any] = {"korekce": max(-10, min(10, kor)), "night": cap}
         if self.st["cfit"]["pts"]:
-            d["w_hi"], d["w_lo"] = (float(x) for x in self.st["cfit"]["pts"])
+            d.update(zip(("w_hi", "w_lo", "o_lo", "o_hi"), (float(x) for x in self.st["cfit"]["pts"])))
         if self.st["summer"]["value"] is not None:
             d["summer_temp"] = float(self.st["summer"]["value"])
-        heat = self._pump_step(now, vals)
+        measuring = self.st["resp"]["status"] == "running"
+        heat = self._resp_step(now, vals) if measuring else self._pump_step(now, vals)
+        sw = self._dhw_step(now, vals)
+        if sw is not None:
+            d["dhw_on"] = sw
         if heat is not None:
             d["heat"] = heat
         times = self._night_times(now, cap, vals)
@@ -943,16 +1464,65 @@ class Optimizer:
             d["night_from"], d["night_to"] = times
         # profil pro srovnání testu
         e = self.st["exp"]
-        if e and not self.safe(now):
-            arm = self.exp_arm(now)
+        if measuring and not self.safe(now):
+            tr.profile = "resp"
+        elif e and not self.safe(now):
+            arm = self.exp_arm(now) if e["lever"] != "dhw" else self.st["dhwc"]["arm"] or self.exp_arm(now)
             midnight = now.astimezone(self.tz).replace(hour=0, minute=0, second=0, microsecond=0)
-            settle = now - max(midnight, datetime.fromisoformat(e["start"])) < timedelta(hours=SETTLE_H)
+            settle = now - max(midnight, datetime.fromisoformat(e["start"])) < timedelta(hours=self._settle_h())
             applicable = e["lever"] != "cap" or (out24 is not None and out24 >= self.cap_min_out()
                                                 and self.st["cap_block_date"] != self.ldate(now))
+            if e["lever"] == "dhw":                          # první den bloku doznívá předchozí stav
+                settle = self._exp_day(now) % DHW_BLOCK == 0
             tr.profile = "settle" if settle else (f"{e['lever']}_{arm}" if applicable else "x")
         else:
             tr.profile = "safe" if self.safe(now) else self.st["phase"]
         return d
+
+    def _settle_h(self) -> float:
+        """Kolik hodin po přepnutí se nehodnotí: podle změřené odezvy domu, 3 až 8 h."""
+        r1 = dyn_obs.stats(self.st["dyn"])["r1"]
+        return max(SETTLE_H, min(8.0, r1 / 60)) if r1 else SETTLE_H
+
+    # ------------------------------------------------------------ co se právě děje (pro panel)
+    def progress(self, now: datetime, tr: Tracker) -> dict:
+        ph, e = self.st["phase"], self.st["exp"]
+        need = self.c(CONF_EXP_HOURS)
+        out: dict[str, Any] = {"stage": "best" if self.st["best"] and ph == "curve" else "exp" if e else
+                               "resp" if self.st["resp"]["status"] == "running" else ph, "lines": [], "frac": None}
+        add = out["lines"].append
+        if not self.st["enabled"]:
+            return {**out, "stage": "off", "lines": ["Optimalizace je vypnutá. Nic neměří, nevyhodnocuje a nemění."]}
+        if ph == "baseline":
+            n, days = self._baseline_days(now, tr), self.c(CONF_BASELINE_DAYS)
+            out["frac"] = min(1.0, n / days)
+            add(f"Měří, jak TČ běží bez zásahů: {n} z {days:.0f} celých dní. S tímto stavem se pak porovnává každá změna.")
+            add("Potom navrhne změřit odezvu domu a začne zkoušet úpravy jednu po druhé.")
+        elif e:
+            hrs = [summarize(tr.profile_bucket(f"{e['lever']}_{a}", datetime.fromisoformat(e["start"]), now))["hours"] for a in ("test", "ctrl")]
+            out["frac"] = min(1.0, min(hrs) / need)
+            add(f"Zkouší změnu: {lever_label(e['lever'], e.get('value', 1))}. Dnes je den "
+                f"{'se změnou' if self.exp_arm(now) == 'test' else 'bez změny'}.")
+            add(f"Naměřeno {hrs[0]:.0f} h se změnou a {hrs[1]:.0f} h bez ní. Potřeba je asi {need:.0f} h od každého; když výsledek není "
+                f"jistý, měří se dál, nejdéle {2 * need:.0f} h.")
+            if self.mode == MODE_MEASURE:
+                add("V režimu Jen měřit zkouška stojí.")
+        elif out["stage"] == "resp":
+            add("Měří odezvu domu: podlaha se jednou nechá stát, dokud dům neklesne o 0,2 °C, pak se topení zase zapne.")
+        elif out["stage"] == "best":
+            add("Další úpravy už nic nezlepšily, tohle je nejlepší nalezené nastavení. Dál hlídá teplotu v domě a po "
+                f"{RECHECK.days} dnech nastavení znovu prověří.")
+        elif ph == "curve":
+            s = self._step_running("water")
+            add(f"Ladí teplotu vody{' – zkouší: ' + s['title'] if s else ''}. Každá změna potřebuje aspoň "
+                f"{self.c(CONF_SETTLE_DAYS):.0f} dny, protože podlaha reaguje pomalu.")
+        else:
+            add("Vybírá další změnu, kterou vyzkouší.")
+        if self.mode == MODE_MEASURE and ph != "baseline":
+            add("Režim Jen měřit: nové změny se nezkoušejí. Pro hledání zapněte Navrhovat nebo Automaticky.")
+        if self.st["pending"]:
+            add("Čeká na vaše schválení návrhu.")
+        return out
 
     # ------------------------------------------------------------ popis stavu
     def _status(self, now: datetime) -> str:
@@ -969,11 +1539,15 @@ class Optimizer:
             txt = "Měří výchozí stav"
         elif ph.startswith("exp_") and self.st["exp"]:
             arm = self.exp_arm(now)
-            txt = f"Test: {LEVERS[self.st['exp']['lever']]} – dnes {'zkouška' if arm == 'test' else 'bez změny'}"
+            e = self.st["exp"]
+            txt = f"Zkouší: {lever_label(e['lever'], e.get('value', 1))} – dnes {'se změnou' if arm == 'test' else 'bez změny'}"
+        elif self.st["resp"]["status"] == "running":
+            txt = {"off": "Měří odezvu domu (podlaha stojí)", "on": "Měří odezvu domu (ohřívá se zpět)"}.get(
+                self.st["resp"]["stage"], "Měří odezvu domu (čeká, až se podlaha zastaví)")
         elif ph == "levers":
             txt = "Připravuje další test"
         else:
-            txt = "Ladí a hlídá teplotu vody"
+            txt = "Nejlepší nastavení nalezeno, hlídá ho" if self.st["best"] else "Ladí teplotu vody"
         if self.st["pending"]:
             txt += " · čeká na schválení"
         return f"{pre}: {txt.lower()}" if pre else txt
