@@ -415,10 +415,52 @@ def test_baseline_untouched() -> None:
     print("[12] Výchozí stav bez zápisů, ruční změny  OK")
 
 
+def test_report() -> None:
+    """Srovnání před a po: stejný provoz = nic průkazného, skutečná úspora se pozná i přes jiné počasí, dny s jiným počasím se vynechají."""
+    from tco import report
+    from tco.tracker import new_bucket
+
+    def day(out: float, e: float, starts: int, prof: str = "x", real: bool = False) -> dict:
+        dd = 22.5 - out
+        return {**new_bucket(), "s": 86400.0, "out_sum": out * 86400, "out_n": 86400.0, "dd": dd, "e_h": e * dd, "q_h": 4 * e * dd, "e_d": 4.0,
+                "starts_h": starts, "an_starts": starts, "an_n": 86400.0, "an_run_s": starts * 1800.0, "tuv_starts": 3, "pump_starts": 10,
+                "house_sum": 22.5 * 86400, "house_n": 86400.0, "sp_n": 86400.0, "prof": {prof: 86400.0},
+                **({"er_h": 2 * e * dd, "er_d": 5.0, "er_n": 86400.0} if real else {})}
+
+    def rep(e1: float, best: bool = True, n0: int = 10, real0: bool = False, real1: bool = False) -> dict:
+        tr, opt = Tracker(TZ), Optimizer({}, TZ)
+        key = lambda i: (START + timedelta(days=i)).astimezone(TZ).strftime("%Y-%m-%d")  # noqa: E731
+        for i in range(n0):
+            tr.days[key(i)] = day(i % 5, 1.0 + 0.02 * (i % 3), 15 + i % 3, "base", real0)
+        for i in range(30, 45):
+            tr.days[key(i)] = day(i % 5 - 0.5, e1 + 0.02 * (i % 3), 10 + i % 3, real=real1)
+        tr.days[key(45)] = day(-15.0, 3.0, 40)                       # mráz, který „před“ nebyl
+        tr.days[key(46)] = day(2.0, 3.0, 40, "measure")              # Jen měřit = původní nastavení
+        opt.st.update(baseline_start=START.isoformat(), baseline_end=(START + timedelta(days=n0, hours=1)).isoformat())
+        if best:
+            opt.st["best"] = {"t": (START + timedelta(days=29, hours=12)).isoformat()}
+        return json.loads(json.dumps(report.build(tr, opt.st, START + timedelta(days=47, hours=12))))
+    r = rep(0.8)
+    assert r["ok"] and r["stage"] == "final" and (r["base"]["used"], r["after"]["used"], r["after"]["n"]) == (10, 15, 16), r["after"]
+    e = r["changes"]["e"]
+    assert e["sure"] and -0.20 < e["v"] < -0.13 and r["changes"]["starts"]["sure"] and not r["changes"]["tuv"]["sure"], r["changes"]
+    assert not rep(1.0)["changes"]["e"]["sure"]
+    assert rep(0.8, best=False)["stage"] == "running"
+    r = rep(0.8, n0=2)
+    assert not r["ok"] and r["base"]["used"] == 2 and "changes" not in r
+    # měřák jen v jednom období se nesmí porovnat s odhadem
+    r = rep(0.8, real1=True)
+    assert not r["real"] and r["changes"]["e"]["v"] == e["v"], r["changes"]["e"]
+    assert rep(0.8, real0=True, real1=True)["real"]
+    assert report.build(Tracker(TZ), Optimizer({}, TZ).st, START)["stage"] == "baseline"
+    print("[13] Srovnání před a po  OK")
+
+
 def main() -> None:
     ok = True
     test_writes()
     test_baseline_untouched()
+    test_report()
     test_an()
     test_score()
     test_dhw_clock()

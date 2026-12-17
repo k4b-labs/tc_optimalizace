@@ -256,7 +256,7 @@ async def main() -> None:
     man = [(m["eid"], m["from"], m["to"], m["by"]) for m in rt.opt.st["manlog"]]
     assert man == [("number.tc_ekv_korekce", 0.0, 1.0, "plc"), ("number.tc_ekv_voda_horni", 39.0, 40.0, "ha"),
                    ("number.tc_ekv_voda_spodni", 26.0, 27.0, "plc")], man
-    assert len(rt.panel_data()["manual"]) == 3
+    assert len(rt.panel_data()["manual"]) == 3 and rt.panel_data()["report"]["stage"] == "baseline"
     rt._tick(dt_util.utcnow() + timedelta(minutes=15))
     await hass.async_block_till_done(wait_background_tasks=True)
     assert float(hass.states.get("number.tc_ekv_korekce").state) == 1.0, "ruční změna ve výchozím stavu zůstane"

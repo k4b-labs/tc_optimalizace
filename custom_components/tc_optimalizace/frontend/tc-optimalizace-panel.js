@@ -121,6 +121,241 @@ const CONFIRM = {
 // seznam změn k lepšímu / horšímu: každá položka zvlášť a nikdy se nezalomí uprostřed čísla
 const effects = (list, cls) => (list && list.length ? `<div class="eff ${cls}">${list.map((x) => `<span>${esc(x)}</span>`).join("")}</div>` : "");
 
+// ---------------------------------------------------------------- Před a po: grafy, protokol v PDF a data v CSV
+// Grafy se kreslí stejnou funkcí do panelu (barvy motivu) i do PDF (černá na bílé).
+const R0 = "#78909c", R1 = "#5c6bc0";      // před, po
+const INK = { fg: "#212121", mut: "#616161", grid: "#dddddd", bg: "#ffffff", good: "#2e7d32", bad: "#c62828" };
+const THEME = { fg: "var(--primary-text-color)", mut: "var(--secondary-text-color)", grid: "var(--divider-color)", bg: "var(--card-background-color)", good: "var(--success-color,#43a047)", bad: "var(--error-color,#db4437)" };
+// [klíč, název, jednotka, desetinná místa, směr: −1 méně je lépe, 1 více je lépe]
+const RCH = [["e", "Spotřeba elektřiny", "kWh/den", 1, -1], ["an", "Ohřevy AN", "za den", 1, -1], ["starts", "Starty TČ", "za den", 1, -1],
+  ["tuv", "Ohřevy TUV", "za den", 1, -1], ["pump", "Starty čerpadla podlahy", "za den", 1, -1], ["an_run", "Délka ohřevu AN", "min", 1, 1], ["cop", "Odhad COP topení", "", 2, 1]];
+const rtext = (x, y, s, c, size = 11, more = "") => `<text x="${x}" y="${y}" fill="${c}" font-size="${size}" ${more}>${esc(s)}</text>`;
+const rday = (iso) => (iso ? `${Number(iso.slice(8, 10))}. ${Number(iso.slice(5, 7))}. ${iso.slice(0, 4)}` : "—");
+const rpct = (v, d = 0) => (Math.abs(v * 100) < 0.5 / 10 ** d ? fmt(0, d, "%") : `${v > 0 ? "+" : "−"}${fmt(Math.abs(v) * 100, d, "%")}`);
+const rtone = (c, dir, k) => (!c || !c.sure ? k.mut : c.v * dir > 0 ? k.good : k.bad);
+
+// změna v % s intervalem nejistoty
+function repChange(r, W, k) {
+  const list = RCH.filter(([key]) => r.changes[key]?.v != null), L = Math.min(170, W * 0.4), RR = 48, row = 30, H = list.length * row + 34;
+  const max = Math.min(2, Math.max(0.1, ...list.map(([key]) => Math.abs(r.changes[key].v) + (r.changes[key].ci || 0))));
+  const { step, top } = nice(max, 2, 0.05), w = W - L - RR, x = (v) => L + (w / 2) * (1 + Math.max(-top, Math.min(top, v)) / top);
+  let s = "";
+  for (let v = -top; v <= top + 1e-9; v += step) s += `<line x1="${x(v)}" x2="${x(v)}" y1="4" y2="${H - 26}" stroke="${Math.abs(v) < 1e-9 ? k.mut : k.grid}"/>${rtext(x(v), H - 10, rpct(v), k.mut, 11, 'text-anchor="middle"')}`;
+  list.forEach(([key, name, , , dir], i) => {
+    const c = r.changes[key], y = 4 + row * i + row / 2, col = rtone(c, dir, k), a = Math.min(x(0), x(c.v));
+    s += rtext(0, y + 4, name, k.fg, 12) + `<rect x="${a}" y="${y - 7}" width="${Math.max(1, Math.abs(x(c.v) - x(0)))}" height="14" rx="2" fill="${col}" fill-opacity="${c.sure ? 1 : 0.55}"/>`;
+    if (c.ci != null) s += `<path d="M${x(c.v - c.ci)} ${y}H${x(c.v + c.ci)}M${x(c.v - c.ci)} ${y - 4}v8M${x(c.v + c.ci)} ${y - 4}v8" stroke="${k.fg}" stroke-width="1.2" fill="none"/>`;
+    s += rtext(W, y + 4, rpct(c.v), col, 12, 'text-anchor="end" font-weight="bold"');
+  });
+  return { s, H };
+}
+
+// dvojice sloupců před / po, hodnoty přepočtené na stejné počasí
+function repBars(r, W, k) {
+  const list = RCH.filter(([key]) => r.norm[key]?.every((v) => v != null)), H = 170, n = list.length, bw = W / n, base = H - 34;
+  let s = "";
+  list.forEach(([key, name, unit], i) => {
+    const [a, b] = r.norm[key], m = Math.max(a, b) || 1, h = (v) => (base - 22) * (v / m), w = Math.min(34, bw * 0.34), c = bw * (i + 0.5);
+    const words = name.replace("čerpadla podlahy", "čerpadla").replace("Spotřeba elektřiny", "Spotřeba").split(" ");
+    [[a, R0, c - w - 1], [b, R1, c + 1]].forEach(([v, col, x]) => {
+      s += `<rect x="${x}" y="${base - h(v)}" width="${w}" height="${h(v)}" rx="2" fill="${col}"/>${rtext(x + w / 2, base - h(v) - 5, fmt(v, 1), k.fg, 11, 'text-anchor="middle"')}`;
+    });
+    s += rtext(c, base + 14, words.join(" "), k.fg, Math.min(11, bw / 7.2), 'text-anchor="middle"') + rtext(c, base + 27, key === "e" ? "kWh/den" : unit, k.mut, 10, 'text-anchor="middle"');
+  });
+  return { s: s + `<line x1="0" x2="${W}" y1="${base}" y2="${base}" stroke="${k.mut}"/>`, H };
+}
+
+// každý den jako bod: vodorovně venkovní teplota, svisle ukazatel; přímka = průběh v daném období
+function repScatter(r, W, k, key, unit) {
+  const H = 210, L = 34, RR = 8, T = 20, B = 34, g = [r.base.days, r.after.days].map((l) => l.filter((d) => d[key] != null && d.out != null)), all = g.flat();
+  if (!all.length) return { s: "", H: 0 };
+  const x0 = Math.floor(Math.min(...all.map((d) => d.out)) - 0.5), x1 = Math.ceil(Math.max(...all.map((d) => d.out)) + 0.5);
+  const { step, top } = nice(Math.max(1, ...all.map((d) => d[key])), 4), x = (v) => L + ((W - L - RR) * (v - x0)) / (x1 - x0), y = (v) => T + (H - T - B) * (1 - v / top);
+  let s = rtext(0, 11, unit, k.mut, 11);
+  for (let v = 0; v <= top + 1e-9; v += step) s += `<line x1="${L}" x2="${W - RR}" y1="${y(v)}" y2="${y(v)}" stroke="${k.grid}"/>${rtext(L - 6, y(v) + 4, fmt(v, step < 1 ? 1 : 0), k.mut, 11, 'text-anchor="end"')}`;
+  const xs = Math.max(1, Math.ceil((x1 - x0) / 7));
+  for (let v = x0; v <= x1; v += xs) s += rtext(x(v), H - 18, fmt(v, 0).replace("-", "−"), k.mut, 11, 'text-anchor="middle"');
+  s += rtext(L + (W - L - RR) / 2, H - 3, "průměrná venkovní teplota dne (°C)", k.mut, 11, 'text-anchor="middle"');
+  g.forEach((l, i) => {
+    const col = i ? R1 : R0, u = l.filter((d) => d.used);
+    if (u.length >= 4) {
+      const mx = u.reduce((a, d) => a + d.out, 0) / u.length, my = u.reduce((a, d) => a + d[key], 0) / u.length;
+      const sxx = u.reduce((a, d) => a + (d.out - mx) ** 2, 0), b = sxx ? u.reduce((a, d) => a + (d.out - mx) * (d[key] - my), 0) / sxx : 0;
+      const lo = Math.min(...u.map((d) => d.out)), hi = Math.max(...u.map((d) => d.out)), f = (o) => Math.max(0, Math.min(top, my + b * (o - mx)));
+      if (hi - lo >= 2) s += `<line x1="${x(lo)}" y1="${y(f(lo))}" x2="${x(hi)}" y2="${y(f(hi))}" stroke="${col}" stroke-width="2"/>`;
+    }
+    // před = čtverec, po = kolečko; nepoužité dny (jiné počasí) jen obrysem
+    l.forEach((d) => {
+      const st = d.used ? `fill="${col}" fill-opacity=".8"` : `fill="none" stroke="${col}" stroke-opacity=".6"`;
+      s += i ? `<circle cx="${x(d.out)}" cy="${y(d[key])}" r="4" ${st}/>` : `<rect x="${x(d.out) - 3.5}" y="${y(d[key]) - 3.5}" width="7" height="7" ${st}/>`;
+    });
+  });
+  return { s, H };
+}
+
+// teplota v domě po dnech, aby bylo vidět, že úspora není na úkor pohodlí
+function repHouse(r, W, k) {
+  const H = 170, L = 34, T = 20, B = 24, gap = 14, a = r.base.days, b = r.after.days, all = [...a, ...b].filter((d) => d.house != null);
+  if (!all.length) return { s: "", H: 0 };
+  const sp = all.filter((d) => d.dev != null).map((d) => d.house - d.dev), v = [...all.map((d) => d.house), ...sp];
+  const lo = Math.floor((Math.min(...v) - 0.3) * 2) / 2, hi = Math.ceil((Math.max(...v) + 0.3) * 2) / 2, y = (t) => T + (H - T - B) * (1 - (t - lo) / (hi - lo));
+  const w = (W - L - gap) / (a.length + b.length), step = hi - lo > 3 ? 1 : 0.5;
+  let s = rtext(0, 11, "°C", k.mut, 11);
+  for (let t = lo; t <= hi + 1e-9; t += step) s += `<line x1="${L}" x2="${W}" y1="${y(t)}" y2="${y(t)}" stroke="${k.grid}"/>${rtext(L - 6, y(t) + 4, fmt(t, 1), k.mut, 11, 'text-anchor="end"')}`;
+  [[a, L, R0, "před"], [b, L + w * a.length + gap, R1, "po"]].forEach(([l, x0, col, name]) => {
+    const p = l.map((d, i) => [x0 + w * (i + 0.5), d]).filter(([, d]) => d.house != null);
+    if (!p.length) return;
+    const q = p.filter(([, d]) => d.dev != null);
+    if (q.length) s += `<path d="${q.map(([x, d], i) => `${i ? "L" : "M"}${x - w / 2} ${y(d.house - d.dev)}L${x + w / 2} ${y(d.house - d.dev)}`).join("")}" stroke="${k.mut}" stroke-dasharray="4 3" fill="none"/>`;
+    s += `<path d="${p.map(([x, d], i) => `${i ? "L" : "M"}${x} ${y(d.house)}`).join("")}" stroke="${col}" stroke-width="2" fill="none"/>${p.map(([x, d]) => `<circle cx="${x}" cy="${y(d.house)}" r="2.5" fill="${col}"/>`).join("")}`;
+    s += rtext(x0 + (w * l.length) / 2, H - 6, name, k.mut, 11, 'text-anchor="middle"');
+  });
+  return { s, H };
+}
+const repSvg = ({ s, H }, W, label) => (H ? `<svg class="rep" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)}">${s}</svg>` : "");
+
+const repHouseText = (r) => {
+  const a = r.base.m, b = r.after.m;
+  if (a.house == null || b.house == null) return "";
+  const d = (b.dev ?? b.house) - (a.dev ?? a.house);
+  return `V domě bylo průměrně ${fmt(a.house, 1)} °C před a ${fmt(b.house, 1)} °C po${d < -0.1 ? `, proti požadované teplotě o ${fmt(-d, 1)} °C chladněji` : ", pohodlí se nezhoršilo"}.`;
+};
+const repHead = (r) => {
+  const e = r.changes.e, what = r.real ? "Spotřeba elektřiny" : "Odhad spotřeby elektřiny";
+  if (e.v == null) return "Spotřebu zatím nejde porovnat.";
+  if (!e.sure) return `${what}: rozdíl zatím není průkazný (${rpct(e.v)} ± ${fmt((e.ci || 0) * 100, 0)} %)`;
+  return `${what} ${e.v < 0 ? "klesla" : "stoupla"} o ${fmt(Math.abs(e.v) * 100, 0)} % (± ${fmt(e.ci * 100, 0)} %)`.replace("Odhad spotřeby elektřiny klesla", "Odhad spotřeby elektřiny klesl").replace("Odhad spotřeby elektřiny stoupla", "Odhad spotřeby elektřiny stoupl");
+};
+const repNotes = (r) => [
+  r.stage === "final" ? "„Po“ jsou celé dny od nalezení nejlepšího nastavení." : "Hledání nejlepšího nastavení ještě běží. „Po“ je posledních 14 dní včetně zkoušek, výsledek je průběžný.",
+  `Porovnávají se jen dny s podobnou venkovní teplotou: ${r.base.used} z ${r.base.n} dní před a ${r.after.used} z ${r.after.n} dní po. Topení, starty a spotřeba jsou přepočtené na stejné počasí (denostupně).`,
+  "Rozmezí ± je 95% interval spolehlivosti z rozdílů mezi dny. Rozdíl, který je menší než toto rozmezí, může být náhoda a je šedý.",
+  r.real ? "Spotřeba je změřená elektroměrem na tepelném čerpadle." : "Spotřeba a COP jsou ODHAD z výkonu kompresoru a technického listu (±20–30 %), nejsou změřené elektroměrem. Počty startů, délky běhu a teploty jsou změřené.",
+  "Výsledek platí pro tento dům. Vliv mělo i chování obyvatel, slunce a vítr, které se nepřepočítávají.",
+];
+// co je nastavené jinak než na začátku
+const repSetup = (d) => {
+  const o = d.originals || {}, v = d.values || {}, out = (d.levers || []).filter((l) => l.status === "accepted").map((l) => l.label);
+  const bands = Object.entries(d.curve || {}).filter(([, b]) => b.base !== Math.round(o.korekce || 0)).map(([n, b]) => `${n}: ${b.base > 0 ? "+" : b.base < 0 ? "−" : ""}${Math.abs(b.base)} °C`);
+  if (bands.length) out.push(`Korekce teploty vody podle venkovní teploty (${bands.join("; ")})`);
+  [["w_hi", "horní teplota vody"], ["w_lo", "spodní teplota vody"], ["o_lo", "spodní venkovní teplota"], ["o_hi", "horní venkovní teplota"]].forEach(([k, n]) => {
+    if (o[k] != null && v[k] != null && o[k] !== v[k]) out.push(`Ekvitermní křivka, ${n}: ${fmt(o[k], 0)} → ${fmt(v[k], 0)} °C`);
+  });
+  if (o.summer_temp != null && v.summer_temp != null && o.summer_temp !== v.summer_temp) out.push(`Teplota pro letní režim: ${fmt(o.summer_temp, 0)} → ${fmt(v.summer_temp, 0)} °C`);
+  return out;
+};
+// řádky tabulky: [název, před, po, změna, směr]
+const repRows = (r) => {
+  const a = r.base.m, b = r.after.m, f = (v, d, u) => fmt(v, d, u);
+  return [...RCH.map(([key, name, unit, dec, dir]) => {
+    const [x, y] = r.norm[key] || [a[key], b[key]], c = r.changes[key];
+    return [`${name}${key === "e" && !r.real ? " (odhad)" : ""}`, f(x, dec, unit), f(y, dec, unit), c, dir];
+  }),
+  ["Teplota v domě", f(a.house, 2, "°C"), f(b.house, 2, "°C")], ["Odchylka od požadované teploty", f(a.dev, 2, "°C"), f(b.dev, 2, "°C")],
+  ["Čas pod požadovanou teplotou", pct(a.below, 1), pct(b.below, 1)], ["Elektrokotel při topení", f(a.biv, 0, "min/den"), f(b.biv, 0, "min/den")],
+  ["Venkovní teplota", f(a.out, 1, "°C"), f(b.out, 1, "°C")]];
+};
+const repChangeText = (c) => (!c || c.v == null ? "" : `${rpct(c.v)}${c.ci == null ? "" : ` ± ${fmt(c.ci * 100, 0)} %`}`);
+
+// --- stránky A4 (595 × 842 bodů) jako SVG
+function repPages(d) {
+  const r = d.report, k = INK, W = 595, H = 842, M = 40, IW = W - 2 * M;
+  const ctx = document.createElement("canvas").getContext("2d"), font = "Roboto, 'Segoe UI', Arial, sans-serif";
+  const wrap = (t, size, w) => {
+    ctx.font = `${size}px ${font}`;
+    const out = [""];
+    t.split(" ").forEach((x) => {
+      const n = out[out.length - 1] ? `${out[out.length - 1]} ${x}` : x;
+      if (ctx.measureText(n).width * 1.03 > w && out[out.length - 1]) out.push(x); else out[out.length - 1] = n;
+    });
+    return out;
+  };
+  const pages = [];
+  let s = "", y = 0;
+  const para = (t, size = 10.5, col = k.fg, more = "", x = M, w = IW) => wrap(t, size, w).forEach((l) => { s += rtext(x, y, l, col, size, more); y += size * 1.45; });
+  const h2 = (t) => { y += 14; s += rtext(M, y, t, k.fg, 13, 'font-weight="bold"'); y += 10; };
+  const chart = (c, x = M) => { s += `<g transform="translate(${x} ${y})">${c.s}</g>`; y += c.H + 12; };
+  const legend = () => { s += `<rect x="${M}" y="${y}" width="9" height="9" fill="${R0}"/>${rtext(M + 14, y + 8.5, "před optimalizací", k.mut, 10)}<circle cx="${M + 124}" cy="${y + 4.5}" r="4.5" fill="${R1}"/>${rtext(M + 133, y + 8.5, "po optimalizaci", k.mut, 10)}`; y += 24; };
+  const end = () => { pages.push(s); s = ""; y = 56; };
+
+  y = 58;
+  s += rtext(M, y, "Optimalizace tepelného čerpadla: před a po", k.fg, 21, 'font-weight="bold"'); y += 20;
+  para(`Před: ${rday(r.base.from)} – ${rday(r.base.to)}   ·   Po: ${rday(r.after.from)} – ${rday(r.after.to)}`, 11, k.mut);
+  y += 6;
+  const final = r.stage === "final", lines = wrap(repHead(r), 15, IW - 28), bh = lines.length * 21 + 40;
+  s += `<rect x="${M}" y="${y}" width="${IW}" height="${bh}" rx="6" fill="#f3f4f8"/><rect x="${M}" y="${y}" width="5" height="${bh}" rx="2" fill="${rtone(r.changes.e, -1, k)}"/>`;
+  const y1 = y + bh; y += 24;
+  lines.forEach((l) => { s += rtext(M + 18, y, l, k.fg, 15, 'font-weight="bold"'); y += 21; });
+  s += rtext(M + 18, y - 2, repHouseText(r), k.mut, 10.5); y = y1 + 8;
+  if (!final) { y += 8; para("Průběžný výsledek: hledání nejlepšího nastavení ještě neskončilo.", 11, k.bad, 'font-weight="bold"'); }
+  h2("Změna proti výchozímu stavu"); chart(repChange(r, IW, k));
+  para("Úsečka ukazuje nejistotu (95 %). Zeleně je průkazné zlepšení, červeně zhoršení, šedě rozdíl, který může být náhoda.", 9.5, k.mut);
+  h2("Před a po při stejném počasí"); y += 4; legend(); chart(repBars(r, IW, k)); end();
+
+  s += rtext(M, y, "Den po dni", k.fg, 17, 'font-weight="bold"'); y += 16; legend();
+  para("Každý bod je jeden den. Prázdné značky jsou dny s jiným počasím, které se do srovnání nepočítají.", 9.5, k.mut);
+  h2(`Spotřeba podle venkovní teploty${r.real ? "" : " (odhad)"}`); y += 2; chart(repScatter(r, IW, k, "e", "kWh za den"));
+  h2("Starty TČ podle venkovní teploty"); y += 2; chart(repScatter(r, IW, k, "starts", "startů za den"));
+  h2("Teplota v domě (čárkovaně požadovaná)"); y += 2; chart(repHouse(r, IW, k)); end();
+
+  s += rtext(M, y, "Statistiky", k.fg, 17, 'font-weight="bold"'); y += 22;
+  const X = [M, M + 290, M + 390, M + IW], right = 'text-anchor="end"';
+  s += rtext(X[1], y, "Před", k.mut, 10, right) + rtext(X[2], y, "Po", k.mut, 10, right) + rtext(X[3], y, "Změna", k.mut, 10, right); y += 6;
+  repRows(r).forEach(([name, a, b, c, dir]) => {
+    s += `<line x1="${M}" x2="${M + IW}" y1="${y}" y2="${y}" stroke="${k.grid}"/>`; y += 14;
+    s += rtext(X[0], y, name, k.fg, 10.5) + rtext(X[1], y, a, k.fg, 10.5, right) + rtext(X[2], y, b, k.fg, 10.5, right) + rtext(X[3], y, repChangeText(c), rtone(c, dir, k), 10.5, right); y += 6;
+  });
+  const bullets = (list) => list.forEach((t) => { s += `<circle cx="${M + 3}" cy="${y - 3.5}" r="1.8" fill="${k.mut}"/>`; para(t, 10.5, k.fg, "", M + 13, IW - 13); y += 3; });
+  y += 18; h2("Co optimalizace nastavila"); y += 8;
+  const set = repSetup(d);
+  bullets(set.length ? set : ["Zatím nic, nastavení je stejné jako na začátku."]);
+  h2("Jak číst výsledky"); y += 8; bullets(repNotes(r)); end();
+  const made = new Date(d.now).toLocaleDateString("cs-CZ");
+  return pages.map((p, i) => `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="${font.replace(/'/g, "")}"><rect width="${W}" height="${H}" fill="#fff"/>${p}
+    ${rtext(M, H - 26, `TČ Optimalizace · github.com/k4b-labs/tc_optimalizace · vytvořeno ${made}`, k.mut, 9)}${rtext(W - M, H - 26, `${i + 1} / ${pages.length}`, k.mut, 9, 'text-anchor="end"')}</svg>`);
+}
+
+// PDF bez knihoven: každá stránka je obrázek, proto sedí čeština i grafy na každém zařízení
+async function repPdf(d) {
+  const S = 2.5, W = 595, H = 842, imgs = [];
+  for (const svg of repPages(d)) {
+    const img = new Image();
+    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+    await img.decode();
+    const c = document.createElement("canvas");
+    c.width = Math.round(W * S); c.height = Math.round(H * S);
+    const g = c.getContext("2d");
+    g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(img, 0, 0, c.width, c.height);
+    const b = atob(c.toDataURL("image/jpeg", 0.93).split(",")[1]);
+    imgs.push({ w: c.width, h: c.height, data: Uint8Array.from(b, (x) => x.charCodeAt(0)) });
+  }
+  const enc = new TextEncoder(), parts = [], pos = [];
+  let len = 0;
+  const put = (x) => { const b = typeof x === "string" ? enc.encode(x) : x; parts.push(b); len += b.length; };
+  const obj = (n, head, data) => { pos[n] = len; put(`${n} 0 obj\n${head}\n`); if (data) { put("stream\n"); put(data); put("\nendstream\n"); } put("endobj\n"); };
+  put("%PDF-1.4\n");
+  obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+  obj(2, `<< /Type /Pages /Count ${imgs.length} /Kids [${imgs.map((_, i) => `${3 + i * 3} 0 R`).join(" ")}] >>`);
+  imgs.forEach((im, i) => {
+    const n = 3 + i * 3, draw = enc.encode(`q ${W} 0 0 ${H} 0 0 cm /I Do Q`);
+    obj(n, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /XObject << /I ${n + 1} 0 R >> >> /Contents ${n + 2} 0 R >>`);
+    obj(n + 1, `<< /Type /XObject /Subtype /Image /Width ${im.w} /Height ${im.h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${im.data.length} >>`, im.data);
+    obj(n + 2, `<< /Length ${draw.length} >>`, draw);
+  });
+  const xref = len;
+  put(`xref\n0 ${pos.length}\n0000000000 65535 f \n${pos.slice(1).map((p) => `${String(p).padStart(10, "0")} 00000 n \n`).join("")}trailer\n<< /Size ${pos.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+  return new Blob(parts, { type: "application/pdf" });
+}
+
+// denní hodnoty pro Excel: středník a desetinná čárka, bez názvů entit a osobních údajů
+function repCsv(r) {
+  const cols = [["out", "venku °C", 2], ["dd", "denostupně", 2], ["e", r.real ? "spotřeba kWh (měřená)" : "spotřeba kWh (odhad)", 2], ["starts", "starty TČ", 1], ["an", "ohřevy AN", 1], ["tuv", "ohřevy TUV", 1], ["cop", "COP (odhad)", 2], ["house", "dům °C", 2], ["dev", "odchylka od požadované °C", 2]];
+  const rows = [["období", "datum", "ve srovnání", ...cols.map((c) => c[1])]];
+  [["před", r.base], ["po", r.after]].forEach(([n, g]) => g.days.forEach((d) => rows.push([n, d.date, d.used ? "ano" : "ne", ...cols.map(([key, , dec]) => (d[key] == null ? "" : d[key].toFixed(dec).replace(".", ",")))])));
+  return new Blob(["﻿" + rows.map((x) => x.join(";")).join("\r\n") + "\r\n"], { type: "text/csv;charset=utf-8" });
+}
+
 class TcOptimalizacePanel extends HTMLElement {
   constructor() {
     super();
@@ -354,6 +589,8 @@ class TcOptimalizacePanel extends HTMLElement {
       .log{max-height:360px;overflow:auto}
       .log div{padding:6px 0;border-bottom:1px solid var(--divider-color);font-size:13px}
       .tag{font-size:11px;padding:1px 6px;border-radius:6px;color:#fff;margin-right:6px}
+      svg.rep{display:block;max-width:100%;height:auto} .rhead{font-size:18px;font-weight:500;margin:4px 0}
+      .rgrid{display:grid;gap:20px;grid-template-columns:repeat(auto-fit,minmax(min(380px,100%),1fr));margin-top:14px} .rgrid h3{font-size:14px;font-weight:500;margin:0 0 8px}
       svg.chart{display:block;touch-action:pan-y;overflow:visible}
       svg.chart text{fill:var(--primary-text-color);opacity:.8;font-size:13px}
       svg.chart .cap{font-size:12px;opacity:.65}
@@ -376,12 +613,12 @@ class TcOptimalizacePanel extends HTMLElement {
     let body;
     if (this._err) body = `<div class="wrap"><div class="card wide err">Chyba: ${esc(this._err)}</div></div>`;
     else if (!d) body = `<div class="wrap"><div class="card wide">Načítám…</div></div>`;
-    else body = `<div class="wrap">${this._status(d, admin)}${this._kpis(d)}${this._daysChart(d)}${this._hoursChart(d)}${this._an(d)}${this._dhw(d)}${this._levers(d)}${this._curve(d)}${this._summer(d)}${this._compare(d)}${this._history(d)}${this._dyn(d)}${this._night(d)}${this._backups(d, admin)}${this._log(d)}${this._about(d)}</div>`;
+    else body = `<div class="wrap">${this._status(d, admin)}${this._kpis(d)}${this._report(d)}${this._daysChart(d)}${this._hoursChart(d)}${this._an(d)}${this._dhw(d)}${this._levers(d)}${this._curve(d)}${this._summer(d)}${this._compare(d)}${this._history(d)}${this._dyn(d)}${this._night(d)}${this._backups(d, admin)}${this._log(d)}${this._about(d)}</div>`;
     const ico = (path) => `<svg viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="${path}"/></svg>`;
     const head = this._card ? "" : `<header><button class="ico" id="sidebar" aria-label="Postranní menu" hidden>${ico("M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z")}</button><h1>TČ Optimalizace</h1>
       <button class="ico" id="more" aria-label="Další možnosti" aria-haspopup="menu">${ico("M12 8a2 2 0 1 0 0-4 2 2 0 0 0 0 4m0 2a2 2 0 1 0 0 4 2 2 0 0 0 0-4m0 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4")}</button>
       <div id="menu" role="menu" hidden><button role="menuitem" data-menu="reload">Obnovit data</button><button role="menuitem" data-menu="howto">Přidat do jiného panelu…</button>
-        <button role="menuitem" data-menu="backups">Zálohy nastavení</button><button role="menuitem" data-menu="log">Záznam změn</button>
+        <button role="menuitem" data-menu="report">Před a po</button><button role="menuitem" data-menu="backups">Zálohy nastavení</button><button role="menuitem" data-menu="log">Záznam změn</button>
         ${admin ? '<button role="menuitem" data-menu="config">Nastavení integrace</button>' : ""}</div></header>`;
     // posunuté tabulky zůstanou po překreslení na místě
     const scrolls = () => {
@@ -422,6 +659,7 @@ class TcOptimalizacePanel extends HTMLElement {
         if (this._open.has(k)) this._open.delete(k); else this._open.add(k);
         this._render();
       }));
+    this.shadowRoot.querySelectorAll("[data-save]").forEach((b) => b.addEventListener("click", () => this._save(b.dataset.save)));
     this.shadowRoot.querySelectorAll("[data-goto]").forEach((b) =>
       b.addEventListener("click", () => this._goto(b.dataset.goto)));
   }
@@ -631,6 +869,50 @@ class TcOptimalizacePanel extends HTMLElement {
       ${last.length ? "" : `<div class="muted" style="margin-bottom:8px">Zatím se nezkoušela žádná změna. Po první tady přibude její sloupec, vždy jsou vidět poslední tři.</div>`}
       <div class="scroll"><table class="cmp"><colgroup><col style="width:22%"><col style="width:11%">${cols.map(() => `<col style="width:${67 / cols.length}%">`).join("")}</colgroup><tr><th></th><th>Výchozí stav</th>${cols.map((c) => `<th>${esc(c.head)}<br>${esc(c.sub)}<br>${c.date}</th>`).join("")}</tr>${rows}${tail}</table></div>${next}
       <div class="muted" style="margin-top:8px">Barevně jsou hodnoty, které daná změna může ovlivnit. Procenta jsou proti výchozímu stavu a u topení, spotřeby a startů jsou přepočtená na stejné počasí, proto nemusí odpovídat prostému rozdílu čísel. „Vliv samotné změny“ porovnává dny se změnou a bez ní ve stejném období, u teploty vody období před ní a po ní.</div></div>`;
+  }
+
+  // srovnání před a po optimalizaci s exportem
+  _report(d) {
+    const r = d.report, card = (x) => `<div class="card wide" id="report"><h2>Před a po optimalizaci</h2>${x}</div>`;
+    if (!r) return "";
+    if (r.stage === "baseline") return card('<div class="muted">Teď se měří výchozí stav („před“). Srovnání se zobrazí, až optimalizace něco změní a naměří aspoň 3 celé topné dny. Čím delší je měření výchozího stavu, tím přesnější bude výsledek: pro srovnání, které chcete ukázat ostatním, nastavte v Nastavení optimalizace aspoň 14 dní.</div>');
+    if (!r.ok) return card(`<div class="muted">Zatím málo srovnatelných dní: před ${r.base.used} z ${r.base.n}, po ${r.after.used} z ${r.after.n}. V každém období jsou potřeba aspoň ${r.need} celé topné dny s podobnou venkovní teplotou.</div>`);
+    // dva sloupce grafů, když se vejdou vedle sebe
+    const full = this._chartW(), W = full >= 780 ? (full - 20) / 2 : full, k = THEME;
+    const tile = ([key, name, unit, dec, dir]) => {
+      const [a, b] = r.norm[key] || [r.base.m[key], r.after.m[key]], c = r.changes[key];
+      return `<div class="kpi"><div class="l">${name}${key === "e" && !r.real ? " (odhad)" : ""}</div><div class="v" style="color:${c.sure ? rtone(c, dir, k) : "inherit"}">${c.v == null ? "—" : rpct(c.v)}</div><div class="l">${fmt(a, dec)} → ${fmt(b, dec)} ${unit}${c.ci == null ? "" : `<br>± ${fmt(c.ci * 100, 0)} %${c.sure ? "" : ", neprůkazné"}`}</div></div>`;
+    };
+    const part = (name, c) => (c.H ? `<div><h3>${name}</h3>${repSvg(c, W, name)}</div>` : "");
+    const rows = repRows(r).map(([n, a, b, c, dir]) => `<tr><td>${n}</td><td>${a}</td><td>${b}</td><td style="color:${rtone(c, dir, k)}">${repChangeText(c)}</td></tr>`).join("");
+    const set = repSetup(d), open = this._open.has("rep");
+    return card(`<div class="muted">Před: ${rday(r.base.from)} – ${rday(r.base.to)} · Po: ${rday(r.after.from)} – ${rday(r.after.to)}${r.stage === "final" ? "" : " · <b>průběžný výsledek, hledání ještě běží</b>"}</div>
+      <div class="rhead">${esc(repHead(r))}</div><div class="muted">${esc(repHouseText(r))}</div>
+      <div class="kpis" style="margin-top:12px">${RCH.filter(([key]) => r.changes[key]).map(tile).join("")}</div>
+      <div class="modes" style="margin-top:12px"><button class="on" data-save="pdf">Stáhnout PDF</button><button data-save="csv">Stáhnout data (CSV)</button></div>
+      <div class="legend">${dot(R0)}před ${dot(R1)}po optimalizaci</div>
+      <div class="rgrid">${part("Změna a její nejistota", repChange(r, W, k))}${part("Před a po při stejném počasí", repBars(r, W, k))}
+        ${part(`Spotřeba podle venkovní teploty${r.real ? "" : " (odhad)"}`, repScatter(r, W, k, "e", "kWh za den"))}${part("Starty TČ podle venkovní teploty", repScatter(r, W, k, "starts", "startů za den"))}
+        ${part("Teplota v domě (čárkovaně požadovaná)", repHouse(r, W, k))}</div>
+      <div style="margin-top:12px"><button class="link" data-open="rep" aria-expanded="${open}">${open ? "▾" : "▸"} Tabulka, nastavení a jak výsledky číst</button>
+      ${open ? `<div class="scroll" style="margin-top:8px"><table><tr><th></th><th>Před</th><th>Po</th><th>Změna</th></tr>${rows}</table></div>
+        <div class="eh" style="margin-top:12px">Co optimalizace nastavila</div><ul class="f">${(set.length ? set : ["Zatím nic, nastavení je stejné jako na začátku."]).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
+        <div class="eh">Jak číst výsledky</div><ul class="f">${repNotes(r).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}</div>`);
+  }
+
+  async _save(kind) {
+    const d = this._data;
+    try {
+      const blob = kind === "pdf" ? await repPdf(d) : repCsv(d.report), a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `tc-optimalizace-pred-a-po-${dayKey(d.now)}.${kind}`;
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    } catch (e) {
+      this._ask("Soubor se nepodařilo vytvořit: " + (e.message || e), "OK");
+    }
   }
 
   _history(d) {

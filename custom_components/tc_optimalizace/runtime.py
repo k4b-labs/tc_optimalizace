@@ -20,6 +20,7 @@ from .const import (
 )
 from . import dhw as dhw_obs
 from . import dyn as dyn_obs
+from . import report
 from . import score
 from . import night as night_obs
 from .optimizer import LEVERS, lever_label, STATUS_NAMES, Optimizer, band_of
@@ -470,6 +471,15 @@ class Runtime:
             "desired": self.desired,
         }
 
+    def report_data(self, now: datetime) -> dict[str, Any]:
+        """Srovnání před a po; počítá se z celých dní, stačí proto přepočet jednou za hodinu nebo při změně stavu hledání."""
+        st = self.opt.st
+        key = (self.tracker.hkey(now), st["baseline_end"], (st["best"] or {}).get("t"))
+        old = getattr(self, "_report", None)
+        if not old or old[0] != key:
+            old = self._report = (key, report.build(self.tracker, st, now))
+        return old[1]
+
     def panel_data(self) -> dict[str, Any]:
         now = dt_util.utcnow()
         tr, st = self.tracker, self.opt.st
@@ -514,6 +524,7 @@ class Runtime:
             "cap_min_out": self.opt.cap_min_out(), "safe_until": st["safe_until"], "exp": st["exp"],
             "exp_arm": self.opt.exp_arm(now), "originals": st["originals"], "writes": self.opt.writes_today(now), "writelog": st["writelog"][-150:][::-1],
             "manual": st["manlog"][-150:][::-1],
+            "report": self.report_data(now),
             "baseline": base, "baseline_start": st["baseline_start"], "baseline_end": st["baseline_end"],
             "recent": recent, "today": self.snap.get("today"),
             "h24": self.snap.get("h24"), "days": days, "hours": hours, "log": st["log"][-80:][::-1],

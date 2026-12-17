@@ -182,9 +182,24 @@ The **TČ Optimalizace** panel is in the sidebar:
 - **Charts** – by day, the last 48 hours, the last 24 hours of heating, DHW by hour.
 - **What is being tried, curve, summer mode** – the state of each change and the learned values.
 - **Comparison and history** – the baseline against the last three changes, and every change made so far.
+- **Before and after** – the baseline against the optimized operation, with charts, uncertainty and export to PDF or CSV (see below).
 - **House response, night mode, backups, log** – what the integration found out and did.
 
 Click a legend item, a value or a table row to highlight it in the chart; click again to cancel. Tap or hover over a chart to see the numbers.
+
+## Before and after
+
+The **Před a po optimalizaci** section compares whole days of the baseline with the days since the best settings were found
+(while the search is running, with the last 14 days, marked as a preliminary result).
+
+- Only days with a similar outdoor temperature are compared; heating, starts and consumption are converted to the same weather.
+- Each change has a 95% confidence interval. A difference smaller than that is shown in grey, because it may be a coincidence.
+- **Stáhnout PDF** creates a three-page A4 report with charts and statistics, **Stáhnout data (CSV)** the daily values for Excel.
+  Neither contains names, addresses or entity names.
+- Without a power meter, consumption and COP are estimates and the report says so.
+
+For a comparison you want to show to others, set at least 14 days of baseline measurement before the search starts and connect a power meter.
+The whole search takes weeks to months.
 
 ## Dashboard card
 
@@ -487,6 +502,20 @@ Hlavní vypínač TČ a nouzový provoz integrace neovládá.
 - **Odezva domu, noční režim, zálohy, záznam** – co integrace zjistila a udělala.
 
 Kliknutí na popisek, hodnotu nebo řádek tabulky ji zvýrazní v grafu, dalším kliknutím se zvýraznění zruší. Klepnutí na graf nebo najetí myší ukáže čísla.
+
+## Před a po
+
+Část **Před a po optimalizaci** porovnává celé dny výchozího stavu se dny od nalezení nejlepšího nastavení
+(dokud hledání běží, s posledními 14 dny, a výsledek je označený jako průběžný).
+
+- Porovnávají se jen dny s podobnou venkovní teplotou. Topení, starty a spotřeba se přepočítají na stejné počasí.
+- U každé změny je 95% interval nejistoty. Menší rozdíl je šedý, protože může být náhoda.
+- **Stáhnout PDF** vytvoří třístránkový protokol A4 s grafy a statistikami, **Stáhnout data (CSV)** denní hodnoty pro Excel.
+  Nejsou v nich jména, adresa ani názvy entit.
+- Bez elektroměru jsou spotřeba a COP odhad a v protokolu je to napsané.
+
+Pro srovnání, které chcete ukázat ostatním, nastavte před začátkem hledání aspoň 14 dní měření výchozího stavu a připojte elektroměr.
+Celé hledání trvá týdny až měsíce.
 
 ## Karta do dashboardu
 
