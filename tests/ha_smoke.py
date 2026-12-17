@@ -122,6 +122,19 @@ async def main() -> None:
         print("  ", e, "=", hass.states.get(e).state)
     assert hass.states.get("select.tc_optimalizace_rezim").state == "measure"
 
+    # --- nastavení (ozubené kolečko): oba formuláře se musí otevřít a uložit
+    for step in ("settings", "entities"):
+        r = await hass.config_entries.options.async_init(entry.entry_id)
+        assert r["type"] == "menu" and step in r["menu_options"], r
+        r = await hass.config_entries.options.async_configure(r["flow_id"], {"next_step_id": step})
+        assert r["type"] == "form" and r["step_id"] == step, r
+        values = {"max_writes": 100} if step == "settings" else dict(INPUTS)
+        r = await hass.config_entries.options.async_configure(r["flow_id"], values)
+        assert r["type"] == "create_entry", r
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert entry.options["max_writes"] == 100 and entry.options["power"] == INPUTS["power"], entry.options
+    assert entry.state is config_entries.ConfigEntryState.LOADED, entry.state
+
     # --- skutečný běh: minutový krok v hlavním vlákně a uložení dat na disk
     n0 = ticks["n"]
     await asyncio.sleep(4.5)

@@ -48,8 +48,10 @@ def _entities_schema(hass: HomeAssistant, cur: dict) -> vol.Schema:
 
 
 def _num(lo: float, hi: float, step: float, unit: str | None = None) -> selector.NumberSelector:
-    return selector.NumberSelector(selector.NumberSelectorConfig(
-        min=lo, max=hi, step=step, unit_of_measurement=unit, mode=selector.NumberSelectorMode.BOX))
+    cfg = selector.NumberSelectorConfig(min=lo, max=hi, step=step, mode=selector.NumberSelectorMode.BOX)
+    if unit is not None:        # HA nepřijme unit_of_measurement=None, formulář by se neotevřel
+        cfg["unit_of_measurement"] = unit
+    return selector.NumberSelector(cfg)
 
 
 def _settings_schema(cur: dict) -> vol.Schema:
