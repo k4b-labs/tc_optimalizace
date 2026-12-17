@@ -7,153 +7,297 @@
 
 *[Česky ↓](#cesky)*
 
-A Home Assistant integration that monitors a heat pump (TČ), tries out changes to its settings on its own
-and evaluates whether they helped. The goal: fewer heat pump starts, lower consumption and the same temperature in the house.
+A Home Assistant integration that watches a heat pump, tries out changes to its settings one at a time
+and keeps only those that measurably helped. The goal is fewer starts, lower consumption and the same temperature in the house.
 
 It was built for a Mitsubishi PUHZ-SW100YHA heat pump with a Tecomat controller (Exinen Smart House TZB), a 200 l buffer tank
-and underfloor heating without a mixing valve. It reads its data from the [Teco WEB](https://github.com/k4b-labs/teco_web) integration.
+and underfloor heating without a mixing valve. It reads and writes through the [Teco WEB](https://github.com/k4b-labs/teco_web) integration.
+The panel itself is in Czech.
 
-## What it does
+**Contents:** [Requirements](#requirements) · [Installation](#installation) · [First days](#first-days) · [Modes](#modes) ·
+[What it tries](#what-it-tries) · [How changes are evaluated](#how-changes-are-evaluated) · [Safeguards](#safeguards) ·
+[Panel](#panel) · [Dashboard card](#dashboard-card) · [Backups](#main-switch-and-backups) · [Settings](#settings) ·
+[Entities](#entities) · [Consumption](#power-consumption) · [Troubleshooting](#troubleshooting) · [Removal](#removal)
 
-1. **Measures.** It counts heat pump starts (heating and domestic hot water (DHW) separately), run lengths, underfloor pump runtime, house temperature,
-   buffer tank swings and electric boiler runtime, and estimates electricity consumption. Buffer tank heating has its own
-   overview: number, length, pauses, and how far from the calculated temperature it starts and stops. It is read from an optional
-   helper (`binary_sensor.tc_stav_zobrazeni_an`); without it, it is derived from compressor output, DHW heating and the electric boiler. Results are converted to heating degree days,
-   so days with different weather can be compared.
-2. **Measures the baseline** (4 days, changes nothing).
-3. **Tests power limiting**: it turns on the heat pump's night mode (max 50 % power) so the heat pump runs longer and starts
-   less often. It alternates days with the test and days without it, then compares the two kinds of days. It only limits power above
-   a certain outdoor temperature. It shifts that threshold when the limited power is not enough.
-   **The integration works out on its own how the night mode behaves.** First it sets the times 00:00–23:30 and waits to see
-   whether it starts. If not, it tries triggering it at the moment of the start time (FROM): it moves the FROM time to the nearest half hour.
-   If it does not start that way either, power limiting is not used. It keeps observing:
-   - how long the mode takes to start and how it ends: by turning off the switch, or only at the end time (TO) (when the switch
-     is not enough, it ends it by moving the TO time),
-   - what percentage the compressor actually runs at in night mode,
-   - whether switching changes the calculated water temperature or the requested house temperature.
+## Requirements
 
-   The findings are shown in the panel. Monitoring also runs in Measure only mode when you turn night mode on manually.
-4. **Tests a wider buffer tank hysteresis**: while the heat pump is heating, it raises the weather-compensation (equithermal) offset (+2 °C), and when it is idle,
-   it lowers it (−2 °C). The tank then swings over a wider range and the heat pump starts less often. When it helps,
-   it also tries wider steps (up to ±4 °C), when it does not, a narrower one.
-5. **Tests longer underfloor pump pauses**: when the pump stops and the house has the requested temperature,
-   it turns off the Heating switch (`switch.tc_topeni`). It turns it back on once the house drops by 0.1 °C, after 60 minutes at the latest.
-   The test compares days with and without pauses: pump starts, heat pump starts, consumption and house temperature. If the pump does not
-   start after the switch is turned back on, the test ends. When you switch to Measure only, restore, turn off or remove the
-   integration, Heating is turned on immediately. A switch you turned off yourself (e.g. in summer) is left alone by the integration.
-6. **Tunes the whole weather-compensation curve**: in each outdoor temperature band it lowers the water temperature by 1 °C
-   (once every 3 days) as long as the house holds its temperature. When it stops doing so, it puts the 1 °C back and remembers the value.
-   Once it knows at least two bands, it fits a straight line through them and rewrites all four curve points (both water
-   temperatures and both outdoor temperatures), choosing the whole-degree combination that matches the line best. Beforehand it
-   verifies that the PLC really calculates the water temperature as a straight line between the points.
-   It changes the slope only when it knows bands at least 8 °C apart, by at most 0.1 per adjustment
-   and 2 °C per point.
-7. **Learns the summer mode temperature**: from daily data (heat used for heating against outdoor temperature) it estimates
-   above which outdoor temperature the house needs no heating. It lowers the summer mode threshold accordingly,
-   by at most 2 °C at a time, never below 12 °C or above the original value. When the house cools down in summer mode,
-   it raises the threshold itself.
-8. **Tests less frequent DHW heating.** After heating it turns off the DHW switch (`switch.tc_tuv_zapnuto`) and turns it back on
-   once the water drops to about 5.5 °C below the requested temperature. **The requested DHW temperature never changes.** On the weekday
-   when it has seen the legionella protection run, it does not postpone heating. It also records:
-   - how many times a day and when it heats, for how long and from what temperature to what temperature,
-   - short interruptions of heating, heating with the electric boiler and estimated consumption,
-   - cooling of the tank with and without circulation, and how many extra heatings circulation costs.
+- Home Assistant 2026.11 or newer.
+- The heat pump available as entities. With Teco WEB and the prefix `tc_` they are prefilled; otherwise pick them in the setup form.
 
-   From this the panel shows what would help, for example how much heating during the warmest part of the day would save.
+**Required entities**
 
-9. **Learns how the house responds**: once, with your approval, it lets the floor stand until the house drops by 0.2 °C. It measures how long
-   cooling and reheating take and adapts waiting times to it. It also checks the outdoor average and the clock of the PLC.
+| What | Default entity | Use |
+|---|---|---|
+| Compressor output (%) | `sensor.tc_vykon` | read |
+| Underfloor pump running | `binary_sensor.tc_topeni_okruh_1_aktivni` | read |
+| DHW heating running | `binary_sensor.tc_tuv_ohrev` | read |
+| Buffer tank temperature | `sensor.tc_akumulacni_nadrz_teplota` | read |
+| House temperature | `sensor.tc_dum_teplota` | read |
+| Outdoor temperature | `sensor.tc_venkovni_teplota` | read |
+| Requested house temperature | `number.tc_topeni_uspora_teplota` | read |
+| Weather-compensation offset | `number.tc_ekv_korekce` | **controlled** |
+| Night mode switch | `switch.tc_nocni_rezim` | **controlled** |
 
-## How changes are evaluated
+**Optional entities** – without them the related function is simply not used
 
-- Only one thing changes at a time. Days with the change alternate with days without it (DHW in three-day blocks, the first day is not counted).
-- Consumption and heating counts are compared for the same weather. For heating changes the same amount of delivered heat is compared,
-  because the floor lends heat from one day to the next.
-- Score = consumption saved + 1/5 of the drop in tank heatings + 1/10 of the drop in DHW heatings + 1/20 of the drop in floor pump starts.
-  A change is kept when the score is at least 3 %, consumption does not rise by more than 3 %, the house is not colder, the electric boiler
-  does not run more and the heat pump still delivers enough heat. The result must exceed random day-to-day differences.
-- After a change that helped, the next step is tried. Rounds repeat (at most five) until nothing improves; that is the best setting found, and it is checked again later.
-- When the house fails to hold its temperature twice a week with a kept change, the change is reverted.
-
-The panel compares the baseline with the last three changes side by side and keeps the history of all changes.
-
-A lower water temperature means a better COP. The underfloor pump also runs longer in one go and switches less often,
-because it heats the room slowly with cooler water. Curve tuning therefore also reduces underfloor switching.
-
-A change is kept only when it helps and the house does not get noticeably colder: the average at most 0.1 °C lower
-and the time below the requested temperature may grow by at most 3 %. Removing the integration also restores the original curve points
-and the summer mode temperature.
-
-## Main switch and backups
-
-The large button in the panel (also `switch.tc_optimalizace_zapnuto`) turns the whole optimization off in any mode: it stops measuring,
-evaluating and changing anything. Temporary interventions are reverted, accepted settings stay in the heat pump.
-
-Before the first change the integration backs up all settings it finds in the PLC. You can create more backups, view them by clicking the date
-(compared with the current values) and restore any of them. A restore writes everything including the requested DHW temperature,
-except the main heat pump switch and emergency operation, and switches to Measure only.
-
-## Modes
-
-- **Measure only:** changes nothing (the recommended start).
-- **Suggest:** savings changes and test starts wait for your approval (notification, panel or button).
-- **Automatic:** it does everything on its own.
-
-The safeguards work in both control modes without approval:
-
-- The house temperature is 0.5 °C below the requested one for 30 minutes: 6 h without tests and the water temperature in that band +1 °C.
-- The electric boiler switches on while power is limited: limiting is turned off for that day and the outdoor temperature threshold moves 2 °C higher.
-- The tank does not heat up within 2 h with limited power: limiting is turned off for that day.
-- Night mode does not activate after being turned on: power limiting is no longer used.
-- More than 120 writes to the PLC per day: hysteresis is not switched until midnight.
+| What | Default entity | Needed for |
+|---|---|---|
+| Night mode from / to / active | `select.tc_nocni_rezim_od`, `select.tc_nocni_rezim_do`, `binary_sensor.tc_nocni_rezim_aktivni` | power limiting |
+| Four curve points | `number.tc_ekv_voda_horni`, `number.tc_ekv_voda_spodni`, `number.tc_ekv_venkovni_spodni`, `number.tc_ekv_venkovni_horni` | rewriting the curve |
+| Calculated water temperature | `sensor.tc_ekv_voda_vypocet` | checking the curve |
+| Heating switch | `switch.tc_topeni` | floor pump pauses, house response |
+| DHW temperature, requested temperature, switch | `sensor.tc_tuv_teplota`, `number.tc_tuv_pozadovana_teplota`, `switch.tc_tuv_zapnuto` | less frequent DHW heating |
+| Electric boiler, stages 1 and 2 | `binary_sensor.tc_bivalent_stupen_1`, `binary_sensor.tc_bivalent_stupen_2` | safeguards, consumption |
+| Summer mode active, its temperature | `binary_sensor.tc_letni_rezim`, `number.tc_letni_rezim_teplota` | summer mode threshold |
+| DHW circulation (PLC, smart plug) | `binary_sensor.tc_cirkulace_bezi`, `switch.cirkulace_tuv_zasuvka` | circulation statistics (read only) |
+| Buffer tank heating running | `binary_sensor.tc_stav_zobrazeni_an` | more accurate count; otherwise it is calculated |
+| PLC clock, 24 h outdoor average | `sensor.tc_cas_plc`, `sensor.tc_venkovni_prumer_24h` | checks |
+| Actual power input (W or kW) | – | measured instead of estimated consumption |
 
 ## Installation
 
-Via HACS (Marketplace): ⋮ → Custom repositories → URL of this repository, type Integration → Download → restart HA.
-HACS only works with public repositories. While the repository is private, copy the folder
-`custom_components/tc_optimalizace` to `config/custom_components/` and restart HA.
-Then Settings → Devices & services → Add integration → **TČ Optimalizace**. Teco WEB entities with the prefix
-`tc_` are prefilled.
+### HACS
 
-A **TČ Optimalizace** panel appears in the sidebar with an overview, a comparison of changes,
-charts, backups and a change log. Click a legend item, a value or a table row to highlight it in the chart;
-tap or hover over the chart to see the numbers. **PLC writes today** expands into a list of what was written, from which value to which, why, and whether it succeeded.
+1. HACS → **⋮ → Custom repositories** → `https://github.com/k4b-labs/tc_optimalizace`, type **Integration**.
+2. Find **TČ Optimalizace**, download it and restart Home Assistant.
+3. **Settings → Devices & services → Add integration → TČ Optimalizace**. Check the entities and leave the mode on **Measure only**.
 
-### In your own dashboard
+### Manually
 
-The same content is available as the card `custom:tc-optimalizace-card`, with no need to add a resource. For a tab next to your existing ones:
-edit the dashboard → **+** (new view) → view type **Panel (single card)** → **Add card** → search for **TČ Optimalizace**.
-The view can then be edited or moved to another dashboard like any other. If the card is not in the list right after an update, reload the page or restart the app.
+Copy `custom_components/tc_optimalizace` to `config/custom_components/`, restart and add the integration as above.
 
-## Removal
+### Moving from a manual copy to HACS
 
-Removing the integration restores the original heat pump settings (offsets, night mode and its times) and deletes the entities,
-the panel and the stored data. Nothing is left behind anywhere else. The original settings can also be restored without removing the integration, using the
-**Restore original heat pump settings** button.
+**Do not remove the integration.** Removing it deletes the measured data. Make a Home Assistant backup, download the integration in HACS
+(it replaces the old folder) and restart. Data and settings are stored outside that folder, so the existing entry carries on.
+
+### Updates
+
+HACS offers new releases. After updating, restart Home Assistant and reload the page or reopen the app.
+
+## First days
+
+1. **Before anything changes**, all settings found in the PLC are backed up automatically.
+2. **Baseline, 4 full days by default.** The integration only measures. Every later change is compared with this.
+3. **Switch to Suggest or Automatic** when you want it to start looking for a better setting. In Measure only it never starts a test.
+4. **House response.** Once, the floor is left standing until the house drops by 0.2 °C (10 h at most). This shows how long your house
+   takes to cool down and warm up, and waiting times adapt to it.
+5. **Tests**, one at a time. Each takes several days, so finding the best setting takes weeks, not hours.
+
+## Modes
+
+| Mode | What it does |
+|---|---|
+| **Measure only** | Starts no tests and makes no new changes. Recommended at the start. Switching back to it restores the original settings. |
+| **Suggest** | Every test and lasting change waits for your approval in the panel, in a notification or by a button entity. |
+| **Automatic** | Does everything on its own. |
+
+Safeguards act without approval in both Suggest and Automatic.
+
+## What it tries
+
+| Change | How it works | What it should bring |
+|---|---|---|
+| **Power limiting** | Uses the heat pump's night mode (max 50 %) above a certain outdoor temperature. | Longer runs, fewer starts, better COP. |
+| **Wider tank hysteresis** | Raises the offset while the heat pump is heating and lowers it while idle, ±1 to ±4 °C. | Fewer tank heatings. |
+| **Less frequent DHW heating** | After heating it turns the DHW switch off and back on when the water is about 5.5 °C below the requested temperature. | Fewer DHW heatings. |
+| **Longer floor pump pauses** | When the pump stops and the house is warm enough, it turns the Heating switch off until the house drops by 0.1 °C. | Fewer pump starts. |
+| **Lower water temperature** | Lowers the water by 1 °C at a time, separately for each outdoor temperature band. | Better COP. |
+| **Summer mode threshold** | Estimates above which outdoor temperature the house needs no heating. | No needless heating in spring and autumn. |
+
+<details>
+<summary><b>Details of each change</b></summary>
+
+**Power limiting.** The integration finds out by itself how night mode behaves. First it sets the times 00:00–23:30 and waits to see whether
+the mode starts. If not, it tries to trigger it by moving the FROM time to the nearest half hour. If that fails too, power limiting is not used.
+It also observes how the mode ends, at what percentage the compressor really runs, and whether the calculated water temperature changes.
+The outdoor threshold (−2 °C by default) moves when the limited power is not enough.
+
+**Hysteresis.** Starts at ±2 °C. If it helps, it tries wider steps; if not, a narrower one.
+
+**DHW.** **The requested DHW temperature never changes.** Heating is not postponed between 12:00 and 15:00, the warmest part of the day, nor on
+the weekday when the integration has seen the legionella protection run. The test starts only once that day is known from the data, or after
+10 days of measuring. Separately, the panel shows how often and when the water is heated, what circulation costs and what heating at a
+warmer time of day would save.
+
+**Floor pump pauses.** A pause lasts 60 minutes at most; the longer step follows the measured response of the house. If the pump does not start
+again after a pause, pauses are no longer used. A Heating switch that you turned off yourself is left alone.
+
+**Water temperature.** In each band (below −8, −8 to −3, −3 to 2, 2 to 7, above 7 °C) the water goes down by 1 °C every 3 days at the earliest, as long
+as the house holds its temperature. When it stops, 1 °C is returned and the value is remembered. Once two bands are known, a line is fitted
+through them and all four curve points are rewritten. Before that the integration verifies that the PLC really calculates the water as a straight
+line between the points. The slope changes by at most 0.1 and each point by at most 2 °C per adjustment, and only when the known bands are at least 8 °C apart.
+
+**Summer mode.** The threshold goes down by at most 2 °C at a time, never below 12 °C or above the original value. If the house cools down
+in summer mode, the threshold goes back up.
+
+</details>
+
+Tests run in rounds, five at most, because the changes influence each other. A round with no improvement means the best setting was found.
+It is checked again after 45 days.
+
+## How changes are evaluated
+
+- **One thing at a time.** Days with the change alternate with days without it. For DHW they alternate in three-day blocks and the first day is not counted.
+- **Same weather.** Consumption and starts are converted to heating degree days. For heating changes the same amount of delivered heat is
+  compared, because the floor lends heat from one day to the next.
+- **Only relevant values count.** A DHW test, for example, is not judged by tank heatings.
+
+> **Score** = consumption saved + 1/5 of the drop in tank heatings + 1/10 of the drop in DHW heatings + 1/20 of the drop in floor pump starts
+>
+> Example: consumption −2 % and tank heatings −30 % give 2 + 6 = **8 %**.
+
+A change is kept only when all of this holds:
+
+- the score is at least 3 % and exceeds random day-to-day differences,
+- consumption does not rise by more than 3 %,
+- the house is at most 0.1 °C colder on average and the time below the requested temperature grows by at most 3 %,
+- the electric boiler does not run more and the heat pump still delivers enough heat.
+
+When the result is unclear, measuring continues up to twice the usual time. If the house fails to hold its temperature twice within
+a week with a kept change, the change is reverted.
+
+## Safeguards
+
+| Situation | Reaction |
+|---|---|
+| House 0.5 °C below the requested temperature for 30 minutes | 6 h without tests and the water in that band +1 °C |
+| Electric boiler starts while power is limited | limiting off for that day, outdoor threshold 2 °C higher |
+| Tank does not heat up within 2 h with limited power | limiting off for that day |
+| Night mode does not activate | power limiting is no longer used |
+| Floor pump or DHW heating does not start after a pause | that change is no longer used |
+| More than 120 writes to the PLC in a day | hysteresis is not switched until midnight |
+| Integration stopped, turned off or removed | heating and DHW switched off temporarily are turned back on |
+
+The integration does not control the main heat pump switch or emergency operation.
+
+## Panel
+
+The **TČ Optimalizace** panel is in the sidebar:
+
+- **Status** – what is happening now and why, suggestions waiting for approval, modes and the main switch.
+  **PLC writes today** expands into a list: what was written, from which value to which, why, and whether it succeeded.
+- **Today and the last 24 hours** – DHW, tank heating, tank temperature, consumption, house.
+- **Charts** – by day, the last 48 hours, the last 24 hours of heating, DHW by hour.
+- **What is being tried, curve, summer mode** – the state of each change and the learned values.
+- **Comparison and history** – the baseline against the last three changes, and every change made so far.
+- **House response, night mode, backups, log** – what the integration found out and did.
+
+Click a legend item, a value or a table row to highlight it in the chart; click again to cancel. Tap or hover over a chart to see the numbers.
+
+## Dashboard card
+
+The same content is available as the card `custom:tc-optimalizace-card`, with no need to add a resource. To have it as a tab next to your existing ones:
+
+1. Edit the dashboard and add a new view with **+**.
+2. Choose the view type **Panel (single card)**.
+3. **Add card** → search for **TČ Optimalizace**.
+
+The view can be edited or moved to another dashboard like any other. YAML: `type: custom:tc-optimalizace-card`.
+
+## Main switch and backups
+
+The large button in the panel (also `switch.tc_optimalizace_zapnuto`) turns everything off in any mode: measuring, evaluating and changing.
+Temporary interventions are reverted, accepted settings stay in the heat pump.
+
+Click a backup's date to compare it with the current values. A restore writes everything in the backup including the requested DHW temperature,
+except the main heat pump switch and emergency operation, and switches to Measure only. The current settings are backed up first.
+
+## Settings
+
+**Settings → Devices & services → TČ Optimalizace → Configure**
+
+| Setting | Default | Range |
+|---|---|---|
+| Days of baseline measuring | 4 | 2–21 |
+| Hours in each arm of a test | 60 | 24–240 |
+| Limit power only above this average outdoor temperature | −2 °C | −15 to 15 |
+| Tank hysteresis widening (± offset) | 2 °C | 1–4 |
+| Lowest / highest offset | −8 / 6 °C | −10 to 0 / 0 to 10 |
+| Lowest water temperature | 24 °C | 20–35 |
+| Safeguard: drop of house temperature | 0.5 °C | 0.3–2.0 |
+| Days between curve changes | 3 | 2–10 |
+| PLC writes per day | 120 | 20–400 |
+| Electric boiler input | 3 kW | 0–12 |
+| Remind me about supporting the project | on | once a month |
+
+The entities can be changed in the same place.
+
+## Entities
+
+Entity IDs are fixed regardless of the language.
+
+| Entity | Meaning |
+|---|---|
+| `switch.tc_optimalizace_zapnuto` | main switch |
+| `select.tc_optimalizace_rezim` | mode: `measure`, `suggest`, `auto` |
+| `button.tc_optimalizace_schvalit`, `_zamitnout` | approve, reject a suggestion |
+| `button.tc_optimalizace_obnovit_puvodni` | restore the original settings |
+| `sensor.tc_optimalizace_stav`, `_navrh`, `_posledni_akce` | status, suggestion, last action |
+| `sensor.tc_optimalizace_starty_dnes_topeni`, `_starty_dnes_tuv`, `_starty_24h` | starts today for heating and DHW, all in 24 h |
+| `sensor.tc_optimalizace_an_ohrevy_dnes`, `_an_doba_dnes`, `_an_delka_24h`, `_an_pauza_24h` | tank heating: number, time, length, pause |
+| `sensor.tc_optimalizace_beh_prumer_24h`, `_cerpadlo_podlahy_24h` | average run, floor pump runtime |
+| `sensor.tc_optimalizace_spotreba_dnes`, `_spotreba_celkem`, `_teplo_celkem` | electricity today and in total, heat in total |
+| `sensor.tc_optimalizace_spotreba_na_denostupen_7d`, `_cop_7d` | consumption per degree day, COP (7 days) |
+| `sensor.tc_optimalizace_korekce_ucena` | learned offset for the current band |
+
+Example: send a suggestion to your phone.
+
+```yaml
+triggers:
+  - trigger: state
+    entity_id: sensor.tc_optimalizace_navrh
+conditions:
+  - condition: template
+    value_template: "{{ trigger.to_state.state not in ['Žádný', 'unknown', 'unavailable'] }}"
+actions:
+  - action: notify.notify
+    data:
+      title: Heat pump
+      message: "{{ trigger.to_state.state }}"
+```
 
 ## Power consumption
 
 Without a power meter, consumption is an estimate based on compressor output and the datasheet (A7/W35 11.2 kW COP 4.45; A2/W35 8.0 kW
-COP 3.62; A−7/W35 8.5 kW COP 2.89; max. input power 5.08 kW), accurate to about ±20–30 %. For comparing before and after a
-change the estimate is enough. With a power meter (the "Actual heat pump power" option), actual consumption is used.
+COP 3.62; A−7/W35 8.5 kW COP 2.89; max. input 5.08 kW), accurate to about ±20–30 %. That is enough for comparing before and after a change,
+because the error is similar in both periods. For a different heat pump, choose a real power meter in the settings.
 
-## Support the project
+## Troubleshooting
 
-The integration is free and open source. If you like my work and it saves you time, I'll be glad of support through GitHub Sponsors, one-time or monthly; GitHub takes no fee from donations by individuals. Once a month the integration reminds you about support with a notification; you can turn it off in the integration settings.
+| Problem | What to do |
+|---|---|
+| The card is not in the list | Reload the page or reopen the app after the update and restart. |
+| The panel looks the same after an update | Restart Home Assistant, then clear the app's frontend cache. |
+| “Entity does not exist” in setup | Check that the Teco WEB entities are available and pick them by hand. |
+| Nothing is being tried | Check the mode, the main switch and whether a suggestion is waiting. The first 4 days are only measured. |
+| DHW postponing does not start | It waits until the legionella protection day is clear, 10 days at most. |
+| A setting changes back by itself | In Suggest and Automatic the integration keeps its own values of the controlled entities. Turn it off or switch to Measure only. |
 
-<p align="center"><a href="https://github.com/sponsors/k4b-labs"><img src="https://img.shields.io/badge/Sponsor_on-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub Sponsors"></a></p>
+Report bugs in [Issues](https://github.com/k4b-labs/tc_optimalizace/issues). Include the version and the Home Assistant log, without passwords and addresses.
+
+## Removal
+
+Removing the integration **restores the original heat pump settings** and deletes the entities, the panel and all measured data.
+To only restore the settings and keep the data, use the button **Restore original heat pump settings**.
+
+All data stays in your Home Assistant; the integration sends nothing out.
 
 ## Development
 
-- `py -3 tests/test_simulace.py`: a simulation of the house, tank and heat pump that goes through the whole optimization procedure
-  (measure only, automatic mode for 60 days with a restart, suggestions, restore, frost).
-- `python tests/ha_smoke.py` (in an environment with the `homeassistant` package): loads the integration in a real HA
-  with fake Teco WEB entities. It goes through the setup flow, entities, writes, panel data, restore and removal.
-- `python tests/panel_demo.py`: creates `tests/panel_demo/index.html` with the panel over data from the simulation.
+- `python tests/test_simulace.py` – a simulation of the house, tank and heat pump that goes through the whole procedure (takes several minutes).
+- `python tests/ha_smoke.py` – loads the integration in a real Home Assistant with fake entities.
+- `python tests/panel_demo.py` – creates `tests/panel_demo/index.html` with the panel over simulated data; open it through a simple web server
+  (`?card` shows the card, `?dark` the dark theme).
 
-Fixed entity_ids: `sensor.tc_optimalizace_stav`, `sensor.tc_optimalizace_navrh`, `select.tc_optimalizace_rezim`,
-`button.tc_optimalizace_schvalit`, `button.tc_optimalizace_zamitnout`, `button.tc_optimalizace_obnovit_puvodni`
-and other `sensor.tc_optimalizace_*`.
+All of them need an environment with the `homeassistant` package.
+
+## Support the project
+
+The integration is free. If it saves you time, I'll be glad of support through GitHub Sponsors, one-time or monthly.
+Once a month the integration shows a reminder, which you can turn off in the settings.
+
+<p align="center"><a href="https://github.com/sponsors/k4b-labs"><img src="https://img.shields.io/badge/Sponsor_on-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub Sponsors"></a></p>
 
 ---
 
@@ -163,155 +307,295 @@ and other `sensor.tc_optimalizace_*`.
 
 *[English ↑](#readme)*
 
-Integrace do Home Assistantu, která sleduje tepelné čerpadlo, sama zkouší úpravy nastavení
-a vyhodnocuje, jestli pomohly. Cíl: méně startů TČ, nižší spotřeba a pořád stejná teplota v domě.
+Integrace do Home Assistantu, která sleduje tepelné čerpadlo, zkouší úpravy nastavení jednu po druhé
+a nechá jen ty, které měřitelně pomohly. Cílem je méně startů, nižší spotřeba a pořád stejná teplota v domě.
 
-Vznikla pro TČ Mitsubishi PUHZ-SW100YHA s regulací Tecomat (Exinen Smart House TZB), akumulační nádrží
-200 l a podlahovým topením bez směšovacího ventilu. Data čte z integrace [Teco WEB](https://github.com/k4b-labs/teco_web).
+Vznikla pro TČ Mitsubishi PUHZ-SW100YHA s regulací Tecomat (Exinen Smart House TZB), akumulační nádrží 200 l
+a podlahovým topením bez směšovacího ventilu. Čte a zapisuje přes integraci [Teco WEB](https://github.com/k4b-labs/teco_web).
 
 <p align="center">
   Líbí se vám moje práce? Budu rád za jakoukoli podporu. ❤️<br>
   <a href="https://github.com/sponsors/k4b-labs"><img src="https://img.shields.io/badge/Podpořit_na-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Podpořit na GitHub Sponsors"></a>
 </p>
 
-## Co dělá
+**Obsah:** [Co je potřeba](#co-je-potřeba) · [Instalace](#instalace) · [První dny](#první-dny) · [Režimy](#režimy) ·
+[Co zkouší](#co-zkouší) · [Jak se změny vyhodnocují](#jak-se-změny-vyhodnocují) · [Pojistky](#pojistky) ·
+[Panel](#panel-v-postranním-menu) · [Karta do dashboardu](#karta-do-dashboardu) · [Zálohy](#hlavní-vypínač-a-zálohy) ·
+[Nastavení](#nastavení) · [Entity](#entity) · [Spotřeba](#spotřeba) · [Řešení potíží](#řešení-potíží) · [Odebrání](#odebrání)
 
-1. **Měří.** Počítá starty TČ (topení a TUV zvlášť), délky běhů, běh čerpadla podlahy, teplotu v domě,
-   výkyvy nádrže, běh elektrokotle a odhaduje spotřebu elektřiny. Ohřev akumulační nádrže (AN) má vlastní přehled:
-   počet, délka, pauzy a o kolik se nádrž liší od vypočtené teploty při zapnutí a vypnutí. Čte se z volitelného pomocníka
-   (`binary_sensor.tc_stav_zobrazeni_an`), bez něj se dopočítá z výkonu kompresoru, ohřevu TUV a elektrokotle. Výsledky přepočítá na denostupně,
-   takže se dají srovnat dny s různým počasím.
-2. **Změří výchozí stav** (4 dny, nic nemění).
-3. **Otestuje omezení výkonu**: zapíná noční režim TČ (max 50 % výkonu), aby TČ běželo déle a startovalo
-   méně často. Střídá dny se zkouškou a bez ní, pak oba druhy dnů porovná. Omezení používá jen nad
-   určitou venkovní teplotou. Hranici si posune, když omezený výkon nestačí.
-   **Jak se noční režim přesně chová, si integrace zjistí sama.** Nejdřív nastaví časy 00:00–23:30 a čeká,
-   jestli se spustí. Když ne, zkusí spuštění v okamžiku času OD: čas OD posune na nejbližší půlhodinu.
-   Když se nespustí ani tak, omezení výkonu nepoužívá. Dál pořád sleduje:
-   - za jak dlouho se režim spustí a čím skončí: vypnutím přepínače, nebo až časem DO (když přepínač
-     nestačí, ukončuje ho posunutím času DO),
-   - na kolik procent kompresor při nočním režimu opravdu jede,
-   - jestli se při přepnutí mění vypočtená teplota vody nebo požadovaná teplota v domě.
+Zkratky: **TČ** = tepelné čerpadlo, **TUV** = teplá užitková voda, **AN** = akumulační nádrž, **COP** = kolik tepla TČ vyrobí z 1 kWh elektřiny.
 
-   Zjištění jsou v panelu. Sledování běží i v režimu Jen měřit, když noční režim zapnete ručně.
-4. **Otestuje širší hysterezi nádrže**: když TČ topí, zvedne korekci ekvitermy (+2 °C), když stojí,
-   sníží ji (−2 °C). Nádrž tak kmitá ve větším rozsahu a TČ startuje méně často. Když to pomůže, zkusí
-   i širší stupně (až ±4 °C), když ne, užší.
-5. **Otestuje delší pauzy čerpadla podlahy**: když se čerpadlo zastaví a dům má požadovanou teplotu,
-   vypne vypínač Topení (`switch.tc_topeni`). Zapne ho, až dům klesne o 0,1 °C, nejpozději po 60 minutách.
-   Test porovná dny s pauzami a bez nich: starty čerpadla, starty TČ, spotřebu a teplotu v domě. Pokud po
-   zapnutí čerpadlo nenaběhne, test skončí. Při přepnutí do Jen měřit, obnovení, vypnutí nebo odebrání
-   integrace se Topení hned zapne. Vypínačem, který jste vypnuli sami (např. v létě), integrace nehýbe.
-6. **Ladí celou ekvitermní křivku**: v každém pásmu venkovní teploty snižuje teplotu vody o 1 °C
-   (jednou za 3 dny), dokud dům drží teplotu. Když přestane, vrátí 1 °C zpět a hodnotu si pamatuje.
-   Jakmile zná aspoň dvě pásma, proloží jimi přímku a přepíše všechny čtyři body křivky (obě teploty vody
-   i obě venkovní teploty). Vybere takovou kombinaci celých stupňů, která přímku vystihne nejlépe. Předtím si ověří,
-   že PLC opravdu počítá teplotu vody jako přímku mezi body.
-   Sklon mění, jen když zná pásma aspoň 8 °C od sebe, a to nejvýš o 0,1 za jednu úpravu
-   a o 2 °C na bod.
-7. **Učí se teplotu pro letní režim**: z denních dat (teplo do topení proti venkovní teplotě) odhadne,
-   nad jakou venkovní teplotou dům topení nepotřebuje. Hranici letního režimu podle toho snižuje,
-   nejvýš o 2 °C najednou, nikdy pod 12 °C ani nad původní hodnotu. Když dům v letním režimu
-   chladne, hranici sama zvedne.
-8. **Otestuje méně časté ohřevy TUV.** Po ohřevu vypne vypínač ohřevu TUV (`switch.tc_tuv_zapnuto`) a zapne ho, až voda
-   klesne asi 5,5 °C pod požadovanou teplotu. **Požadovaná teplota TUV se nikdy nemění.** V den v týdnu, kdy viděla běžet
-   ochranu proti legionele, ohřev neodkládá. Dál zaznamenává:
-   - kolikrát denně a kdy se ohřívá, jak dlouho a od jaké do jaké teploty,
-   - krátká přerušení ohřevu, ohřevy s elektrokotlem a odhad spotřeby,
-   - chladnutí zásobníku s cirkulací a bez ní a kolik ohřevů navíc cirkulace stojí.
+## Co je potřeba
 
-   Z toho v panelu ukazuje, co by pomohlo, třeba kolik by ušetřil ohřev v nejteplejší části dne.
+- Home Assistant 2026.11 nebo novější.
+- Tepelné čerpadlo dostupné jako entity. S Teco WEB a předponou `tc_` se předvyplní, jinak je vyberete v průvodci.
 
-9. **Učí se odezvu domu**: jednou, po schválení, nechá podlahu stát, dokud dům neklesne o 0,2 °C. Změří, jak dlouho
-   trvá vychladnutí a ohřátí, a podle toho upraví čekání mezi změnami. Kontroluje i venkovní průměr a hodiny v PLC.
+**Povinné entity**
 
-## Jak se změny vyhodnocují
+| Co | Výchozí entita | Použití |
+|---|---|---|
+| Výkon kompresoru (%) | `sensor.tc_vykon` | čte se |
+| Čerpadlo podlahy běží | `binary_sensor.tc_topeni_okruh_1_aktivni` | čte se |
+| Ohřev TUV běží | `binary_sensor.tc_tuv_ohrev` | čte se |
+| Teplota akumulační nádrže | `sensor.tc_akumulacni_nadrz_teplota` | čte se |
+| Teplota v domě | `sensor.tc_dum_teplota` | čte se |
+| Venkovní teplota | `sensor.tc_venkovni_teplota` | čte se |
+| Požadovaná teplota v domě | `number.tc_topeni_uspora_teplota` | čte se |
+| Korekce ekvitermní teploty | `number.tc_ekv_korekce` | **ovládá se** |
+| Přepínač nočního režimu | `switch.tc_nocni_rezim` | **ovládá se** |
 
-- Mění se vždy jen jedna věc. Dny se změnou se střídají se dny bez ní (u TUV po třech dnech, první se nepočítá).
-- Spotřeba a počty ohřevů se porovnávají při stejném počasí. U úprav topení se porovnává stejné množství dodaného tepla,
-  protože podlaha si teplo mezi dny půjčuje.
-- Skóre = úspora spotřeby + pětina úbytku ohřevů AN + desetina úbytku ohřevů TUV + dvacetina úbytku startů čerpadla podlahy.
-  Změna zůstane, když je skóre aspoň 3 %, spotřeba nevzroste o víc než 3 %, v domě není chladněji, nepřibyl elektrokotel
-  a TČ pořád dodá dost tepla. Výsledek musí být větší než náhodné rozdíly mezi dny.
-- Po změně, která pomohla, se zkusí další stupeň. Kola se opakují (nejvýš pět), dokud se něco zlepšuje. Výsledek je nejlepší nalezené nastavení a později se znovu prověří.
-- Když dům s přijatou změnou dvakrát za týden nedrží teplotu, změna se vrátí.
+**Volitelné entity** – bez nich se jen nepoužije příslušná funkce
 
-Panel ukazuje vedle sebe výchozí stav a poslední tři změny a drží historii všech změn.
-
-Nižší teplota vody znamená lepší COP. Čerpadlo podlahy přitom běží déle v kuse a spíná méně často,
-protože místnost dohřívá pomalu chladnější vodou. Ladění křivky tedy snižuje i spínání podlahy.
-
-Úprava se nechá, jen když pomůže a v domě přitom není znatelně chladněji: průměr nejvýš o 0,1 °C níž
-a čas pod požadovanou teplotou se smí prodloužit nejvýš o 3 %. Odebrání integrace vrátí i původní body křivky
-a teplotu pro letní režim.
-
-## Hlavní vypínač a zálohy
-
-Velké tlačítko v panelu (i `switch.tc_optimalizace_zapnuto`) vypne celou optimalizaci v jakémkoli režimu: přestane měřit,
-vyhodnocovat i cokoli měnit. Dočasné zásahy se vrátí, přijatá nastavení v TČ zůstanou.
-
-Před první změnou si integrace zazálohuje všechna nastavení, která v PLC najde. Další zálohy se vytváří tlačítkem. Kliknutím na datum
-se zobrazí uložené hodnoty vedle současných a každou zálohu jde obnovit. Obnovení zapíše všechno včetně požadované teploty TUV,
-kromě hlavního vypínače TČ a nouzového provozu, a přepne na Jen měřit.
-
-## Režimy
-
-- **Jen měřit:** nic nemění (doporučený začátek).
-- **Navrhovat:** úsporné změny a začátky testů čekají na schválení (oznámení, panel nebo tlačítko).
-- **Automaticky:** všechno provádí sama.
-
-Pojistky fungují v obou řídicích režimech bez schválení:
-
-- Teplota v domě je 30 minut o 0,5 °C pod požadovanou: 6 h bez zkoušek a teplota vody v daném pásmu +1 °C.
-- Sepne elektrokotel při omezeném výkonu: omezení se ten den vypne a hranice venkovní teploty se posune o 2 °C výš.
-- Nádrž se s omezeným výkonem 2 h nenahřeje: omezení se ten den vypne.
-- Noční režim se po zapnutí neaktivuje: omezení výkonu se přestane používat.
-- Zápisů do PLC je za den víc než 120: do půlnoci se nepřepíná hystereze.
+| Co | Výchozí entita | K čemu |
+|---|---|---|
+| Noční režim od / do / aktivní | `select.tc_nocni_rezim_od`, `select.tc_nocni_rezim_do`, `binary_sensor.tc_nocni_rezim_aktivni` | omezení výkonu |
+| Čtyři body křivky | `number.tc_ekv_voda_horni`, `number.tc_ekv_voda_spodni`, `number.tc_ekv_venkovni_spodni`, `number.tc_ekv_venkovni_horni` | přepsání křivky |
+| Vypočtená teplota vody | `sensor.tc_ekv_voda_vypocet` | ověření křivky |
+| Vypínač Topení | `switch.tc_topeni` | pauzy čerpadla podlahy, odezva domu |
+| Teplota TUV, požadovaná teplota, vypínač | `sensor.tc_tuv_teplota`, `number.tc_tuv_pozadovana_teplota`, `switch.tc_tuv_zapnuto` | méně časté ohřevy TUV |
+| Elektrokotel, 1. a 2. stupeň | `binary_sensor.tc_bivalent_stupen_1`, `binary_sensor.tc_bivalent_stupen_2` | pojistky, spotřeba |
+| Letní režim aktivní a jeho teplota | `binary_sensor.tc_letni_rezim`, `number.tc_letni_rezim_teplota` | hranice letního režimu |
+| Cirkulace TUV (PLC, zásuvka) | `binary_sensor.tc_cirkulace_bezi`, `switch.cirkulace_tuv_zasuvka` | statistika cirkulace (jen čtení) |
+| Ohřev AN běží | `binary_sensor.tc_stav_zobrazeni_an` | přesnější počet, jinak se dopočítá |
+| Hodiny PLC, venkovní průměr 24 h | `sensor.tc_cas_plc`, `sensor.tc_venkovni_prumer_24h` | kontrola |
+| Skutečný příkon TČ (W nebo kW) | – | měřená spotřeba místo odhadu |
 
 ## Instalace
 
-Přes HACS (Marketplace): ⋮ → Vlastní repozitáře → URL tohoto repozitáře, typ Integrace → stáhnout → restart HA.
-HACS umí jen veřejné repozitáře. Dokud je repozitář soukromý, nakopírujte složku
-`custom_components/tc_optimalizace` do `config/custom_components/` a restartujte HA.
-Pak Nastavení → Zařízení a služby → Přidat integraci → **TČ Optimalizace**. Entity Teco WEB s předponou
-`tc_` se předvyplní.
+### HACS
 
-V postranním menu přibude panel **TČ Optimalizace** s přehledem, porovnáním změn,
-grafy, zálohami a záznamem změn. Kliknutí na popisek, hodnotu nebo řádek tabulky ji zvýrazní v grafu,
-klepnutí na graf nebo najetí myší ukáže čísla. **Zápisů do PLC dnes** se rozbalí na seznam: co se zapsalo, z jaké hodnoty na jakou, proč a jestli se to povedlo.
+1. HACS → **⋮ → Vlastní repozitáře** → `https://github.com/k4b-labs/tc_optimalizace`, typ **Integrace**.
+2. Vyhledejte **TČ Optimalizace**, stáhněte ji a restartujte Home Assistant.
+3. **Nastavení → Zařízení a služby → Přidat integraci → TČ Optimalizace**. Zkontrolujte entity a nechte režim **Jen měřit**.
 
-### Ve vlastním dashboardu
+### Ručně
 
-Stejný obsah je i jako karta `custom:tc-optimalizace-card`, zdroj se přidávat nemusí. Záložka vedle těch, které už máte:
-úpravy dashboardu → **+** (nová záložka) → typ zobrazení **Panel (jedna karta)** → **Přidat kartu** → vyhledat **TČ Optimalizace**.
-Záložku pak jde upravovat i přesunout do jiného panelu jako každou jinou. Když karta hned po aktualizaci v seznamu není, obnovte stránku nebo restartujte aplikaci.
+Složku `custom_components/tc_optimalizace` nakopírujte do `config/custom_components/`, restartujte a přidejte integraci stejně jako výše.
 
-## Odebrání
+### Přechod z ruční kopie na HACS
 
-Odebráním integrace se vrátí původní nastavení TČ (korekce, noční režim a jeho časy), smažou se entity,
-panel i uložená data. Nikde jinde nic nezůstane. Původní nastavení jde vrátit i bez odebrání, tlačítkem
-**Obnovit původní nastavení TČ**.
+**Integraci neodebírejte**, smazala by se naměřená data. Vytvořte zálohu Home Assistantu, stáhněte integraci v HACS
+(starou složku nahradí) a restartujte. Data a nastavení jsou uložená mimo tuto složku, takže původní položka pokračuje dál.
+
+### Aktualizace
+
+Nové verze nabídne HACS. Po aktualizaci restartujte Home Assistant a obnovte stránku nebo znovu otevřete aplikaci.
+
+## První dny
+
+1. **Než se cokoli změní**, všechna nastavení nalezená v PLC se sama zazálohují.
+2. **Výchozí stav, standardně 4 celé dny.** Integrace jen měří. S tímto stavem se pak porovnává každá změna.
+3. **Přepněte na Navrhovat nebo Automaticky**, až budete chtít hledat lepší nastavení. V režimu Jen měřit žádná zkouška nezačne.
+4. **Odezva domu.** Podlaha se jednou nechá stát, dokud dům neklesne o 0,2 °C (nejdéle 10 h). Tím se zjistí, jak rychle váš dům
+   chladne a ohřívá se, a podle toho se upraví čekání mezi změnami.
+5. **Zkoušky**, vždy jen jedna. Každá trvá několik dní, takže najít nejlepší nastavení trvá týdny, ne hodiny.
+
+## Režimy
+
+| Režim | Co dělá |
+|---|---|
+| **Jen měřit** | Nezačíná zkoušky a nedělá nové změny. Doporučený začátek. Přepnutí zpět na něj vrátí původní nastavení. |
+| **Navrhovat** | Každá zkouška i trvalá změna čeká na schválení v panelu, z oznámení nebo tlačítkem. |
+| **Automaticky** | Všechno provádí sama. |
+
+Pojistky zasahují bez schválení v režimech Navrhovat i Automaticky.
+
+## Co zkouší
+
+| Úprava | Jak funguje | Co má přinést |
+|---|---|---|
+| **Omezení výkonu** | Nad určitou venkovní teplotou použije noční režim TČ (max 50 %). | Delší běhy, méně startů, lepší COP. |
+| **Širší hystereze nádrže** | Když TČ topí, korekci zvedne, když stojí, sníží ji. Rozsah ±1 až ±4 °C. | Méně ohřevů AN. |
+| **Méně časté ohřevy TUV** | Po ohřevu vypne vypínač TUV a zapne ho, až voda klesne asi 5,5 °C pod požadovanou teplotu. | Méně ohřevů TUV. |
+| **Delší pauzy čerpadla podlahy** | Když se čerpadlo zastaví a v domě je dost teplo, vypne Topení, dokud dům neklesne o 0,1 °C. | Méně startů čerpadla. |
+| **Nižší teplota vody** | Snižuje vodu po 1 °C zvlášť pro každé pásmo venkovní teploty. | Lepší COP. |
+| **Hranice letního režimu** | Odhadne, nad jakou venkovní teplotou dům topení nepotřebuje. | Žádné zbytečné topení na jaře a na podzim. |
+
+<details>
+<summary><b>Podrobnosti k jednotlivým úpravám</b></summary>
+
+**Omezení výkonu.** Jak se noční režim chová, si integrace zjistí sama. Nejdřív nastaví časy 00:00–23:30 a čeká, jestli se režim spustí.
+Když ne, zkusí ho spustit posunutím času OD na nejbližší půlhodinu. Když nepomůže ani to, omezení výkonu nepoužívá. Dál sleduje,
+čím režim končí, na kolik procent kompresor opravdu jede a jestli se nemění vypočtená teplota vody. Hranice venkovní teploty (na začátku −2 °C)
+se posouvá, když omezený výkon nestačí.
+
+**Hystereze.** Začíná na ±2 °C. Když pomůže, zkusí širší stupně, když ne, užší.
+
+**TUV.** **Požadovaná teplota TUV se při zkouškách nikdy nemění.** Ohřev se neodkládá mezi 12. a 15. hodinou, v nejteplejší části dne, ani v den v týdnu,
+kdy integrace viděla běžet ochranu proti legionele. Zkouška začne, až je tento den z dat jasný, nejpozději po 10 dnech měření.
+Panel navíc ukazuje, jak často a kdy se voda ohřívá, kolik stojí cirkulace a co by ušetřil ohřev v teplejší části dne.
+
+**Pauzy čerpadla podlahy.** Pauza trvá nejvýš 60 minut, delší stupeň se řídí změřenou odezvou domu. Když čerpadlo po pauze nenaběhne,
+pauzy se přestanou používat. Vypínačem Topení, který jste vypnuli sami, integrace nehýbe.
+
+**Teplota vody.** V každém pásmu (pod −8, −8 až −3, −3 až 2, 2 až 7, nad 7 °C) se voda snižuje o 1 °C, nejdřív jednou za 3 dny, dokud dům drží teplotu.
+Když přestane, 1 °C se vrátí a hodnota se zapamatuje. Jakmile jsou známá dvě pásma, proloží se jimi přímka a přepíšou se všechny čtyři body křivky.
+Předtím si integrace ověří, že PLC počítá vodu opravdu jako přímku mezi body. Sklon se mění nejvýš o 0,1 a bod o 2 °C za jednu úpravu,
+a jen když jsou známá pásma aspoň 8 °C od sebe.
+
+**Letní režim.** Hranice se snižuje nejvýš o 2 °C najednou, nikdy pod 12 °C ani nad původní hodnotu. Když dům v letním režimu chladne, hranice se zase zvedne.
+
+</details>
+
+Zkouší se v kolech, nejvýš v pěti, protože se úpravy navzájem ovlivňují. Kolo bez zlepšení znamená nejlepší nalezené nastavení.
+To se po 45 dnech znovu prověří.
+
+## Jak se změny vyhodnocují
+
+- **Vždy jen jedna věc.** Dny se změnou se střídají se dny bez ní. U TUV se střídají po třech dnech a první den se nepočítá.
+- **Stejné počasí.** Spotřeba a starty se přepočítají na denostupně. U úprav topení se porovnává stejné množství dodaného tepla,
+  protože podlaha si teplo mezi dny půjčuje.
+- **Jen to, co změna může ovlivnit.** Zkouška TUV se třeba nehodnotí podle ohřevů nádrže.
+
+> **Skóre** = úspora spotřeby + pětina úbytku ohřevů AN + desetina úbytku ohřevů TUV + dvacetina úbytku startů čerpadla podlahy
+>
+> Příklad: spotřeba −2 % a ohřevy AN −30 % dají 2 + 6 = **8 %**.
+
+Změna zůstane, jen když platí všechno z toho:
+
+- skóre je aspoň 3 % a je větší než náhodné rozdíly mezi dny,
+- spotřeba nevzrostla o víc než 3 %,
+- v domě je průměrně nejvýš o 0,1 °C chladněji a čas pod požadovanou teplotou narostl nejvýš o 3 %,
+- nepřibyl elektrokotel a TČ pořád dodá dost tepla.
+
+Když výsledek není jasný, měří se dál, nejdéle dvojnásobek obvyklé doby. Když dům s přijatou změnou dvakrát za týden nedrží teplotu, změna se vrátí.
+
+## Pojistky
+
+| Situace | Reakce |
+|---|---|
+| Dům je 30 minut o 0,5 °C pod požadovanou teplotou | 6 h bez zkoušek a voda v daném pásmu +1 °C |
+| Při omezeném výkonu sepne elektrokotel | omezení se ten den vypne, hranice venkovní teploty o 2 °C výš |
+| Nádrž se s omezeným výkonem do 2 h nenahřeje | omezení se ten den vypne |
+| Noční režim se neaktivuje | omezení výkonu se přestane používat |
+| Čerpadlo podlahy nebo ohřev TUV po pauze nenaběhne | tato úprava se přestane používat |
+| Víc než 120 zápisů do PLC za den | do půlnoci se nepřepíná hystereze |
+| Integrace se zastaví, vypne nebo odebere | dočasně vypnuté topení a ohřev TUV se zapnou zpět |
+
+Hlavní vypínač TČ a nouzový provoz integrace neovládá.
+
+## Panel v postranním menu
+
+- **Stav** – co se právě děje a proč, návrhy ke schválení, režimy a hlavní vypínač.
+  **Zápisů do PLC dnes** se rozbalí na seznam: co se zapsalo, z jaké hodnoty na jakou, proč a jestli se to povedlo.
+- **Dnes a posledních 24 h** – TUV, ohřev AN, teplota nádrže, spotřeba, dům.
+- **Grafy** – vývoj po dnech, posledních 48 hodin, ohřevy za 24 hodin, TUV podle hodiny.
+- **Co se zkouší, křivka, letní režim** – stav jednotlivých úprav a naučené hodnoty.
+- **Porovnání a historie změn** – výchozí stav vedle posledních tří změn a všechny dosavadní změny.
+- **Odezva domu, noční režim, zálohy, záznam** – co integrace zjistila a udělala.
+
+Kliknutí na popisek, hodnotu nebo řádek tabulky ji zvýrazní v grafu, dalším kliknutím se zvýraznění zruší. Klepnutí na graf nebo najetí myší ukáže čísla.
+
+## Karta do dashboardu
+
+Stejný obsah je i jako karta `custom:tc-optimalizace-card`, zdroj se přidávat nemusí. Jako záložku vedle těch, které už máte, ji přidáte takto:
+
+1. Zapněte úpravy dashboardu a přes **+** přidejte novou záložku.
+2. Vyberte typ zobrazení **Panel (jedna karta)**.
+3. **Přidat kartu** → vyhledejte **TČ Optimalizace**.
+
+Záložku jde upravovat i přesunout do jiného panelu jako každou jinou. V YAML: `type: custom:tc-optimalizace-card`.
+
+## Hlavní vypínač a zálohy
+
+Velké tlačítko v panelu (i `switch.tc_optimalizace_zapnuto`) vypne všechno v jakémkoli režimu: měření, vyhodnocování i změny.
+Dočasné zásahy se vrátí, přijatá nastavení v TČ zůstanou.
+
+Kliknutím na datum zálohy ji porovnáte se současnými hodnotami. Obnovení zapíše vše ze zálohy včetně požadované teploty TUV,
+kromě hlavního vypínače TČ a nouzového provozu, a přepne na Jen měřit. Současné nastavení se předtím samo zazálohuje.
+
+## Nastavení
+
+**Nastavení → Zařízení a služby → TČ Optimalizace → Nastavit**
+
+| Nastavení | Výchozí | Rozsah |
+|---|---|---|
+| Dní měření výchozího stavu | 4 | 2–21 |
+| Hodin v každé větvi testu | 60 | 24–240 |
+| Omezení výkonu jen nad průměrnou venkovní teplotou | −2 °C | −15 až 15 |
+| Rozšíření hystereze nádrže (± korekce) | 2 °C | 1–4 |
+| Nejnižší / nejvyšší korekce | −8 / 6 °C | −10 až 0 / 0 až 10 |
+| Nejnižší teplota vody | 24 °C | 20–35 |
+| Pojistka: pokles teploty v domě | 0,5 °C | 0,3–2,0 |
+| Dní mezi změnami křivky | 3 | 2–10 |
+| Nejvýše zápisů do PLC za den | 120 | 20–400 |
+| Příkon bivalentního zdroje (elektrokotle) | 3 kW | 0–12 |
+| Připomínat podporu projektu | zapnuto | jednou za měsíc |
+
+Na stejném místě jde změnit i vybrané entity.
+
+## Entity
+
+Názvy entit jsou pevné a nezávisí na jazyce.
+
+| Entita | Význam |
+|---|---|
+| `switch.tc_optimalizace_zapnuto` | hlavní vypínač |
+| `select.tc_optimalizace_rezim` | režim: `measure`, `suggest`, `auto` |
+| `button.tc_optimalizace_schvalit`, `_zamitnout` | schválit, zamítnout návrh |
+| `button.tc_optimalizace_obnovit_puvodni` | obnovit původní nastavení |
+| `sensor.tc_optimalizace_stav`, `_navrh`, `_posledni_akce` | stav, návrh, poslední akce |
+| `sensor.tc_optimalizace_starty_dnes_topeni`, `_starty_dnes_tuv`, `_starty_24h` | starty dnes pro topení a TUV, všechny za 24 h |
+| `sensor.tc_optimalizace_an_ohrevy_dnes`, `_an_doba_dnes`, `_an_delka_24h`, `_an_pauza_24h` | ohřev AN: počet, doba, délka, pauza |
+| `sensor.tc_optimalizace_beh_prumer_24h`, `_cerpadlo_podlahy_24h` | průměrný běh TČ, běh čerpadla podlahy |
+| `sensor.tc_optimalizace_spotreba_dnes`, `_spotreba_celkem`, `_teplo_celkem` | elektřina dnes a celkem, teplo celkem |
+| `sensor.tc_optimalizace_spotreba_na_denostupen_7d`, `_cop_7d` | spotřeba na denostupeň, COP (7 dní) |
+| `sensor.tc_optimalizace_korekce_ucena` | naučená korekce pro současné pásmo |
+
+Příklad: poslat návrh do telefonu.
+
+```yaml
+triggers:
+  - trigger: state
+    entity_id: sensor.tc_optimalizace_navrh
+conditions:
+  - condition: template
+    value_template: "{{ trigger.to_state.state not in ['Žádný', 'unknown', 'unavailable'] }}"
+actions:
+  - action: notify.notify
+    data:
+      title: Tepelné čerpadlo
+      message: "{{ trigger.to_state.state }}"
+```
 
 ## Spotřeba
 
-Bez měřáku je spotřeba odhad z výkonu kompresoru a technického listu (A7/W35 11,2 kW COP 4,45; A2/W35 8,0 kW
-COP 3,62; A−7/W35 8,5 kW COP 2,89; max. příkon 5,08 kW), přesnost asi ±20–30 %. Na srovnání před a po
-změně odhad stačí. S měřákem příkonu (volba „Skutečný příkon TČ“) se použije skutečná spotřeba.
+Bez měřáku je spotřeba odhad z výkonu kompresoru a technického listu (A7/W35 11,2 kW COP 4,45; A2/W35 8,0 kW COP 3,62;
+A−7/W35 8,5 kW COP 2,89; max. příkon 5,08 kW), přesnost asi ±20–30 %. Na srovnání před změnou a po ní to stačí, protože chyba je v obou
+obdobích podobná. Pro jiné TČ vyberte v nastavení skutečný měřák příkonu.
 
-## Podpora projektu
+## Řešení potíží
 
-Integrace je zdarma a s otevřeným kódem. Pokud se vám moje práce líbí a šetří vám čas, budu rád za podporu přes GitHub Sponsors. Jednorázově i měsíčně, GitHub si z darů od jednotlivců nebere žádný poplatek. Integrace jednou za měsíc připomene podporu upozorněním; vypnete ho v nastavení integrace.
+| Potíž | Co s tím |
+|---|---|
+| Karta není v seznamu | Po aktualizaci a restartu obnovte stránku nebo znovu otevřete aplikaci. |
+| Panel po aktualizaci vypadá stejně | Restartujte Home Assistant a v aplikaci vymažte mezipaměť frontendu. |
+| „Entita neexistuje“ v průvodci | Zkontrolujte, že jsou entity Teco WEB dostupné, a vyberte je ručně. |
+| Nic se nezkouší | Zkontrolujte režim, hlavní vypínač a jestli nečeká návrh. První 4 dny se jen měří. |
+| Odkládání ohřevu TUV nezačíná | Čeká se, až bude jasný den ochrany proti legionele, nejdéle 10 dní. |
+| Nastavení se samo vrací | V režimech Navrhovat a Automaticky drží integrace u ovládaných entit svoje hodnoty. Vypněte ji nebo přepněte na Jen měřit. |
 
-<p align="center"><a href="https://github.com/sponsors/k4b-labs"><img src="https://img.shields.io/badge/Podpořit_na-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Podpořit na GitHub Sponsors"></a></p>
+Chyby hlaste v [Issues](https://github.com/k4b-labs/tc_optimalizace/issues). Přidejte verzi a záznam z Home Assistantu, bez hesel a adres.
+
+## Odebrání
+
+Odebrání integrace **vrátí původní nastavení TČ** a smaže entity, panel i všechna naměřená data.
+Když chcete jen vrátit nastavení a data si nechat, použijte tlačítko **Obnovit původní nastavení TČ**.
+
+Všechna data zůstávají ve vašem Home Assistantu, integrace nic neodesílá.
 
 ## Vývoj
 
-- `py -3 tests/test_simulace.py`: simulace domu, nádrže a TČ, která projde celý postup optimalizace
-  (jen měření, automatický režim 60 dní s restartem, návrhy, obnovení, mráz).
-- `python tests/ha_smoke.py` (v prostředí s balíkem `homeassistant`): načte integraci v opravdovém HA
-  s falešnými entitami Teco WEB. Projde průvodce, entity, zápisy, data pro panel, obnovení a odebrání.
-- `python tests/panel_demo.py`: vytvoří `tests/panel_demo/index.html` s panelem nad daty ze simulace.
+- `python tests/test_simulace.py` – simulace domu, nádrže a TČ, která projde celý postup (trvá několik minut).
+- `python tests/ha_smoke.py` – načte integraci v opravdovém Home Assistantu s falešnými entitami.
+- `python tests/panel_demo.py` – vytvoří `tests/panel_demo/index.html` s panelem nad daty ze simulace; otevřete ho přes jednoduchý webový server
+  (`?card` ukáže kartu, `?dark` tmavý motiv).
 
-Pevné entity_id: `sensor.tc_optimalizace_stav`, `sensor.tc_optimalizace_navrh`, `select.tc_optimalizace_rezim`,
-`button.tc_optimalizace_schvalit`, `button.tc_optimalizace_zamitnout`, `button.tc_optimalizace_obnovit_puvodni`
-a další `sensor.tc_optimalizace_*`.
+Všechny potřebují prostředí s balíkem `homeassistant`.
+
+## Podpora projektu
+
+Integrace je zdarma. Pokud vám šetří čas, budu rád za podporu přes GitHub Sponsors, jednorázově i měsíčně.
+Jednou za měsíc se ukáže připomínka, kterou jde v nastavení vypnout.
+
+<p align="center"><a href="https://github.com/sponsors/k4b-labs"><img src="https://img.shields.io/badge/Podpořit_na-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Podpořit na GitHub Sponsors"></a></p>

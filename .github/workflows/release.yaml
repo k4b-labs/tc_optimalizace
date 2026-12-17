@@ -1,0 +1,37 @@
+# Po odeslání značky vX.Y.Z vytvoří vydání; poznámky jsou text značky (git tag -a).
+# Vydání tak nevytváří osobní účet, ale GitHub Actions.
+name: Vydání
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Zkontrolovat verzi a vytvořit vydání
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION=$(jq -r .version custom_components/tc_optimalizace/manifest.json)
+          if [ "v$VERSION" != "$TAG" ]; then echo "Značka $TAG nesedí s verzí $VERSION v manifestu"; exit 1; fi
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          git for-each-ref "refs/tags/$TAG" --format='%(contents)' > notes.md
+          # vydání vytvořené z Actions nespustí sponsor-release.yaml, tlačítko se proto připíše tady
+          cat >> notes.md <<'EOF'
+
+          ---
+
+          <p align="center">
+            Líbí se vám moje práce? Budu rád za jakoukoli podporu. ❤️<br>
+            Like my work? Any support is appreciated.<br>
+            <a href="https://github.com/sponsors/k4b-labs"><img src="https://img.shields.io/badge/Sponsor_on-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub Sponsors"></a>
+          </p>
+          EOF
+          gh release create "$TAG" --title "$TAG" --notes-file notes.md --verify-tag
