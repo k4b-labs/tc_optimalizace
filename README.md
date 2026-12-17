@@ -177,6 +177,7 @@ The **TČ Optimalizace** panel is in the sidebar:
 
 - **Status** – what is happening now and why, suggestions waiting for approval, modes and the main switch.
   **PLC writes today** expands into a list: what was written, from which value to which, why, and whether it succeeded.
+  It also lists your own changes of the heat pump settings (made on the heat pump, in Home Assistant or by an automation).
 - **Today and the last 24 hours** – DHW, tank heating, tank temperature, consumption, house.
 - **Charts** – by day, the last 48 hours, the last 24 hours of heating, DHW by hour.
 - **What is being tried, curve, summer mode** – the state of each change and the learned values.
@@ -478,6 +479,7 @@ Hlavní vypínač TČ a nouzový provoz integrace neovládá.
 
 - **Stav** – co se právě děje a proč, návrhy ke schválení, režimy a hlavní vypínač.
   **Zápisů do PLC dnes** se rozbalí na seznam: co se zapsalo, z jaké hodnoty na jakou, proč a jestli se to povedlo.
+  Jsou tam i vaše vlastní změny nastavení TČ (na TČ, v Home Assistantu nebo z automatizace).
 - **Dnes a posledních 24 h** – TUV, ohřev AN, teplota nádrže, spotřeba, dům.
 - **Grafy** – vývoj po dnech, posledních 48 hodin, ohřevy za 24 hodin, TUV podle hodiny.
 - **Co se zkouší, křivka, letní režim** – stav jednotlivých úprav a naučené hodnoty.

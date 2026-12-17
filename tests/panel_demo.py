@@ -60,6 +60,8 @@ for h, eid, a, b, key, ok in ((30, "number.tc_ekv_voda_horni", 39.0, 38.0, "w_hi
     rec = opt.note_write(now - timedelta(hours=h), {"eid": eid, "name": NAMES[eid][0], "unit": NAMES[eid][1], "from": a, "to": b,
                                                     "why": opt.why(key, b, now)})
     rec.update(ok=ok, err="Časový limit" if ok is False else "")
+for h, eid, a, b, by in ((26, "number.tc_ekv_voda_spodni", 26.0, 25.0, "plc"), (1, "number.tc_ekv_korekce", 2.0, 1.0, "ha")):
+    opt.note_manual(now - timedelta(hours=h), {"eid": eid, "name": NAMES[eid][0], "unit": NAMES[eid][1], "from": a, "to": b, "by": by})
 vals = house.readings(dt_util.utcnow())
 rt.values = lambda: vals
 rt.snap = rt.snapshot(dt_util.utcnow(), vals)

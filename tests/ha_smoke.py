@@ -226,6 +226,49 @@ async def main() -> None:
     assert rt.opt.st["originals"]["korekce"] == 0.0 and rt.opt.st["originals"]["night_from"] == "22:00"
     assert rt.opt.st["originals"]["w_hi"] == 39.0 and rt.opt.st["originals"]["w_lo"] == 26.0, rt.opt.st["originals"]
 
+    # --- výchozí stav v režimu Automaticky: po startu HA (hodnoty nenačtené) ani potom se nic nezapisuje
+    assert rt.opt.st["phase"] == "baseline"
+    ctl = {e: hass.states.get(e) for e in ("number.tc_ekv_korekce", "switch.tc_nocni_rezim")}
+    rt.opt.st["manlog"].clear()
+    for e in ctl:
+        hass.states.async_set(e, "unavailable")
+    rt._tick(dt_util.utcnow() + timedelta(minutes=5))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    rt.opt.st["phase"] = "curve"                              # mimo výchozí stav: nenačtená hodnota se také nezapisuje
+    rt._tick(dt_util.utcnow() + timedelta(minutes=10))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    rt.opt.st["phase"], rt.opt.st["curve"] = "baseline", {}
+    for e, s in ctl.items():
+        hass.states.async_set(e, s.state, s.attributes)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert not [c for c in calls if c[0] != "static"], calls
+    assert rt.opt.st["manlog"] == [], rt.opt.st["manlog"]
+
+    # --- změny mimo integraci: na TČ, v HA uživatelem, během výpadku
+    hass.states.async_set("number.tc_ekv_korekce", "1.0")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    hass.services.async_register("number", "set_value", set_value)
+    await hass.services.async_call("number", "set_value", {"entity_id": "number.tc_ekv_voda_horni", "value": 40.0},
+                                   blocking=True, context=core.Context(user_id="u"))
+    hass.states.async_set("number.tc_ekv_voda_spodni", "unavailable")
+    hass.states.async_set("number.tc_ekv_voda_spodni", "27.0")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    man = [(m["eid"], m["from"], m["to"], m["by"]) for m in rt.opt.st["manlog"]]
+    assert man == [("number.tc_ekv_korekce", 0.0, 1.0, "plc"), ("number.tc_ekv_voda_horni", 39.0, 40.0, "ha"),
+                   ("number.tc_ekv_voda_spodni", 26.0, 27.0, "plc")], man
+    assert len(rt.panel_data()["manual"]) == 3
+    rt._tick(dt_util.utcnow() + timedelta(minutes=15))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert float(hass.states.get("number.tc_ekv_korekce").state) == 1.0, "ruční změna ve výchozím stavu zůstane"
+    for e, v in (("number.tc_ekv_korekce", "0.0"), ("number.tc_ekv_voda_horni", "39.0"), ("number.tc_ekv_voda_spodni", "26.0")):
+        hass.states.async_set(e, v)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    rt._tick(dt_util.utcnow() + timedelta(minutes=20))
+    assert rt.opt.st["originals"]["w_hi"] == 39.0 and rt.opt.st["originals"]["korekce"] == 0.0
+    calls.clear()
+    rt.last_write.clear()
+    n_man = len(rt.opt.st["manlog"])
+
     # integrace načetla platformu select, ta registruje vlastní select.select_option: vrátit náhradu
     hass.services.async_register("select", "select_option", sel)
 
@@ -256,6 +299,7 @@ async def main() -> None:
     assert not any(c[1] == "number.tc_tuv_pozadovana_teplota" for c in calls if len(c) > 1), "TUV se nesmí měnit"
     assert ("switch", "switch.tc_topeni", False) in calls, calls          # pauza čerpadla
     assert rt.opt.st["pump"]["owned"]
+    assert len(rt.opt.st["manlog"]) == n_man, rt.opt.st["manlog"][n_man:]      # vlastní zápisy nejsou „vaše změna“
     assert all(w["why"] and w["ok"] is True for w in rt.opt.st["writelog"]), rt.opt.st["writelog"]
     for w in rt.opt.st["writelog"]:
         print("  ", w["name"], w["from"], "→", w["to"], "|", w["why"])

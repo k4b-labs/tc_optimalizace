@@ -349,7 +349,7 @@ class TcOptimalizacePanel extends HTMLElement {
       th,td{padding:6px 8px;text-align:right;border-bottom:1px solid var(--divider-color)}
       th:first-child,td:first-child{text-align:left}
       th{font-weight:500;color:var(--secondary-text-color);font-size:12px}
-      .good{color:var(--success-color,#43a047)} .bad{color:var(--error-color,#db4437)}
+      .mine{color:var(--info-color,#039be5)} .good{color:var(--success-color,#43a047)} .bad{color:var(--error-color,#db4437)}
       .chip{display:inline-block;padding:2px 8px;border-radius:10px;font-size:12px;background:var(--secondary-background-color)}
       .log{max-height:360px;overflow:auto}
       .log div{padding:6px 0;border-bottom:1px solid var(--divider-color);font-size:13px}
@@ -437,6 +437,7 @@ class TcOptimalizacePanel extends HTMLElement {
       : "";
     const safe = d.safe_until && new Date(d.safe_until) > new Date() ? `<div class="chip" style="background:var(--error-color);color:#fff">Pojistka do ${tm(d.safe_until)}</div> ` : "";
     const v = d.values || {}, pr = d.progress || { lines: [] }, on = d.enabled !== false;
+    const man = (d.manual || []).filter((w) => dayKey(w.t) === dayKey(d.now)).length;
     const left = d.job ? Object.entries(d.job.vals).filter(([e, x]) => d.now_items?.[e] && d.now_items[e].v !== x).length : 0;
     return `<div class="card wide"><div class="top">
         <button class="power ${on ? "run" : "off"}" ${admin ? "" : "disabled"} data-act="${on ? "disable" : "enable"}" aria-pressed="${on}">
@@ -453,7 +454,7 @@ class TcOptimalizacePanel extends HTMLElement {
       ${safe}<span class="chip">Venku teď ${fmt(v.out)} °C, průměr 24 h ${fmt(d.out24)} °C (pásmo ${esc(d.band)})</span>
       <span class="chip">Korekce teď: ${fmt(v.korekce, 0)} °C</span>
       <span class="chip">Noční režim (omezení výkonu): ${v.night ? "zapnut" : "vypnut"}</span>
-      <button class="chip" data-open="writes" aria-expanded="${this._open.has("writes")}">${this._open.has("writes") ? "▾" : "▸"} Zápisů do PLC dnes: ${d.writes?.n ?? 0}</button>
+      <button class="chip" data-open="writes" aria-expanded="${this._open.has("writes")}">${this._open.has("writes") ? "▾" : "▸"} Zápisů do PLC dnes: ${d.writes?.n ?? 0}${man ? ` · vaše změny: ${man}` : ""}</button>
       ${this._open.has("writes") ? this._writes(d) : ""}
       <div style="margin-top:12px"><button class="link" data-open="how">Jak se rozhoduje, co je lepší?</button>
       ${this._open.has("how") ? `<ul class="f" style="margin-top:8px">
@@ -470,16 +471,18 @@ class TcOptimalizacePanel extends HTMLElement {
 
   // zápisy do PLC: co, z čeho na co, proč a jak dopadly
   _writes(d) {
-    const list = d.writelog || [], today = dayKey(d.now), n = d.writes?.n ?? 0;
+    const own = d.writelog || [], today = dayKey(d.now), n = d.writes?.n ?? 0;
+    const list = [...own, ...(d.manual || [])].sort((a, b) => new Date(b.t) - new Date(a.t));
+    const BY = { ha: "Změněno ručně v Home Assistantu", auto: "Změnila automatizace nebo skript v Home Assistantu", plc: "Změněno mimo Home Assistant (na TČ nebo na jeho webu)" };
     const state = (w) => (w.ok === true ? '<span class="good">zapsáno</span>' : w.ok === false ? `<span class="bad">nepovedlo se${w.err ? ` (${esc(w.err)})` : ""}</span>` : w.ok === null ? "zapisuje se" : "výsledek neznámý (restart)");
-    const row = (w) => `<div><span class="muted">${dayKey(w.t) === today ? hm(w.t) : tm(w.t)}</span> ${esc(w.name)}: ${showVal(w.from, w.unit)} → <b>${showVal(w.to, w.unit)}</b> · ${state(w)}<span class="sub">${esc(w.why)}</span></div>`;
+    const row = (w) => `<div><span class="muted">${dayKey(w.t) === today ? hm(w.t) : tm(w.t)}</span> ${esc(w.name)}: ${showVal(w.from, w.unit)} → <b>${showVal(w.to, w.unit)}</b> · ${w.by ? '<span class="mine">vaše změna</span>' : state(w)}<span class="sub">${esc(w.by ? BY[w.by] : w.why)}</span></div>`;
     const now = list.filter((w) => dayKey(w.t) === today), old = list.filter((w) => dayKey(w.t) !== today).slice(0, 30);
     const part = (name, rows) => (rows.length ? `<div class="eh">${name}</div>${rows.map(row).join("")}` : "");
-    const lost = list.length < 150 ? n - now.length : 0;
-    return `<div class="set" style="border-color:${C.house}"><h3>Zápisy do PLC</h3>
-      <div class="muted" style="margin-bottom:6px">Všechny tyto zápisy udělala integrace TČ Optimalizace. Změny, které uděláte sami v TČ nebo v Home Assistantu, se sem nepočítají.</div>
+    const lost = own.length < 150 ? n - own.filter((w) => dayKey(w.t) === today).length : 0;
+    return `<div class="set" style="border-color:${C.house}"><h3>Zápisy do PLC a vaše změny</h3>
+      <div class="muted" style="margin-bottom:6px">Zápisy integrace mají výsledek a důvod. Označení <span class="mine">vaše změna</span> má vše, co integrace neudělala: změny na TČ, v Home Assistantu i z automatizací. Do počtu zápisů se nepočítají.</div>
       ${lost > 0 ? `<div class="muted">Dnešní zápisy bez podrobností: ${lost}. Proběhly před aktualizací na verzi 0.6.0.</div>` : ""}
-      ${now.length || old.length ? `<div class="log">${part("Dnes", now)}${part("Předchozí dny", old)}</div>` : lost > 0 ? "" : '<div class="muted">Zatím žádný zápis.</div>'}</div>`;
+      ${now.length || old.length ? `<div class="log">${part("Dnes", now)}${part("Předchozí dny", old)}</div>` : lost > 0 ? "" : '<div class="muted">Zatím žádný zápis ani změna.</div>'}</div>`;
   }
 
   // zálohy nastavení: seznam, náhled po kliknutí na datum, obnovení

@@ -398,9 +398,27 @@ def test_writes() -> None:
     print("[11] Přehled zápisů do PLC  OK")
 
 
+def test_baseline_untouched() -> None:
+    """Při měření výchozího stavu se nic nezapisuje a ruční změna platí jako nové původní nastavení."""
+    def manual(day, opt, house, t):
+        if day == 1:
+            house.korekce, house.night, house.w_hi = 2, True, 41.0
+    opt, tr, h, st = run(3, "auto", House(), on_day=manual)
+    assert opt.st["phase"] == "baseline" and st["writes"] == 0, (opt.st["phase"], st)
+    assert h.korekce == 2 and h.night and opt.st["originals"]["korekce"] == 2 and opt.st["originals"]["w_hi"] == 41.0
+    # postupné přestavování = jeden záznam, vrácení zpět = žádný
+    for i, (a, b) in enumerate(((0.0, 1.0), (1.0, 2.0), (2.0, 3.0))):
+        opt.note_manual(START + timedelta(seconds=20 * i), {"eid": "number.x", "name": "X", "unit": "", "from": a, "to": b, "by": "plc"})
+    assert [(m["from"], m["to"]) for m in opt.st["manlog"]] == [(0.0, 3.0)], opt.st["manlog"]
+    opt.note_manual(START + timedelta(seconds=90), {"eid": "number.x", "name": "X", "unit": "", "from": 3.0, "to": 0.0, "by": "plc"})
+    assert opt.st["manlog"] == []
+    print("[12] Výchozí stav bez zápisů, ruční změny  OK")
+
+
 def main() -> None:
     ok = True
     test_writes()
+    test_baseline_untouched()
     test_an()
     test_score()
     test_dhw_clock()

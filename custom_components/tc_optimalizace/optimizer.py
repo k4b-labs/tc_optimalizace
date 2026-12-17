@@ -65,6 +65,8 @@ SUMMER_GUARD = timedelta(hours=2)
 # typická venkovní teplota (průměr 24 h) v pásmu – pro proložení křivky
 BAND_X = {n: (hi - 3 if lo < -50 else lo + 3 if hi > 50 else (lo + hi) / 2) for lo, hi, n in BANDS}
 
+MANUAL_JOIN = timedelta(minutes=2)      # ruční změny téže hodnoty rychle po sobě = jeden záznam
+
 
 def curve_line(pts, o: float) -> float:
     """Teplota vody podle ekvitermy PLC: přímka mezi body (o_lo, w_hi) a (o_hi, w_lo), mimo ně konstantní."""
@@ -121,6 +123,8 @@ def default_state() -> dict[str, Any]:
         "cap_min_out": None, "cap_block_date": None, "cap_slow": [], "trips": [], "kept": [], "failed": [], "curve_t": None,
         "exp": None, "curve": {}, "pending": None, "safe_until": None, "below_since": None,
         "writes": {"date": "", "n": 0, "limited": False}, "writelog": [], "log": [], "seq": 0,
+        # změny nastavení TČ, které neudělala integrace, a poslední známé hodnoty (pozná se i změna během restartu HA)
+        "manlog": [], "known": {},
         # jak se noční režim TČ spouští: "window" = stačí, aby čas byl v okně od–do;
         # "edge" = spustí se až v okamžiku času OD; "broken" = nepodařilo se ho spustit
         "night": {"stage": "window", "method": None, "slot": None, "applied": None, "want": None,
@@ -416,6 +420,19 @@ class Optimizer:
             w["limited"] = True
             self.log(now, f"Dosažen denní limit zápisů do PLC ({w['n']}): do půlnoci bez přepínání hystereze", "safety")
         return rec
+
+    def note_manual(self, now: datetime, info: dict) -> None:
+        """Změna nastavení mimo optimalizaci. Postupné přestavování (šipky po jedné) se spojí do jednoho záznamu."""
+        log = self.st["manlog"]
+        last = next((x for x in reversed(log) if x["eid"] == info["eid"]), None)
+        own = next((x for x in reversed(self.st["writelog"]) if x["eid"] == info["eid"]), None)
+        if (last and last["to"] == info["from"] and last["by"] == info["by"]
+                and now - datetime.fromisoformat(last["t"]) < MANUAL_JOIN and not (own and own["t"] > last["t"])):
+            log.remove(last)
+            info = {**info, "from": last["from"]}
+            if info["from"] == info["to"]:              # vráceno zpátky, nic se nezměnilo
+                return
+        self.st["manlog"] = (log + [{"t": now.isoformat(), **info}])[-300:]
 
     def writes_today(self, now: datetime) -> dict:
         """Počet zápisů za dnešek (uložený počet se nuluje až dalším zápisem, po půlnoci by platil včerejší)."""
@@ -1511,6 +1528,16 @@ class Optimizer:
         times = self._night_times(now, cap, vals)
         if times:
             d["night_from"], d["night_to"] = times
+        # výchozí stav se měří bez zásahů: nic se nevnucuje a ruční změna platí jako nové původní nastavení
+        if self.st["phase"] == "baseline" and not self.st["curve"] and not any(v["value"] for v in self.st["levers"].values()):
+            for k in ("korekce", "night", "night_from", "night_to"):
+                d.pop(k, None)
+                if vals.get(k) is not None:
+                    self.st["originals"][k] = vals[k]
+            if not self.st["cfit"]["pts"]:
+                self.st["originals"].update({k: vals[k] for k in ("w_hi", "w_lo", "o_lo", "o_hi") if vals.get(k) is not None})
+            if self.st["summer"]["value"] is None and vals.get("summer_temp") is not None:
+                self.st["originals"]["summer_temp"] = vals["summer_temp"]
         # profil pro srovnání testu
         e = self.st["exp"]
         if measuring and not self.safe(now):

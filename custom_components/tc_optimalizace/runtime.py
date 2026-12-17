@@ -7,8 +7,8 @@ import logging
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP, STATE_UNAVAILABLE, STATE_UNKNOWN
-from homeassistant.core import Event, HomeAssistant, State, callback
+from homeassistant.const import EVENT_CALL_SERVICE, EVENT_HOMEASSISTANT_STOP, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import Context, Event, HomeAssistant, State, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
 from homeassistant.helpers.storage import Store
@@ -28,6 +28,8 @@ from .tracker import summarize
 _LOGGER = logging.getLogger(__name__)
 WRITE_GAP = timedelta(seconds=90)      # nejdřív za tolik znovu zapsat stejnou entitu
 WRITE_TIMEOUT = 180
+OWN_TAIL = timedelta(minutes=2)        # tak dlouho po vlastním zápisu můžou dobíhat mezihodnoty
+JOB_MAX = timedelta(hours=1)           # déle se při obnovení nečeká na nedostupnou entitu
 NOTIFY_ID = f"{DOMAIN}_navrh"
 
 
@@ -50,6 +52,12 @@ def parse_state(st: State | None) -> Any:
         return float(st.state)
     except (TypeError, ValueError):
         return None
+
+
+def same_value(a: Any, b: Any) -> bool:
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool) and not isinstance(b, bool):
+        return abs(a - b) < 0.05
+    return a == b
 
 
 def entity_map(entry: ConfigEntry) -> dict[str, str]:
@@ -83,6 +91,9 @@ class Runtime:
         self.desired: dict | None = None
         self.snap: dict[str, Any] = {}
         self.warned: set[str] = set()
+        self.ctx = Context()                     # podle něj se poznají vlastní volání služeb
+        self.write_end: dict[str, datetime] = {}
+        self.ha_calls: dict[str, tuple[datetime, str]] = {}
         self.signal = f"{DOMAIN}_{entry.entry_id}_update"
 
     # ------------------------------------------------------------ start / stop
@@ -107,6 +118,7 @@ class Runtime:
                     self._tick(dt_util.utcnow())          # hystereze: reagovat hned na start / stop
 
         self.unsubs.append(async_track_state_change_event(self.hass, list(self.ents.values()), _changed))
+        self._watch_settings(now)
         # pozor: obsluha časovače musí být @callback, jinak ji HA spustí v jiném vlákně
         @callback
         def _every_tick(_now: datetime) -> None:
@@ -125,6 +137,57 @@ class Runtime:
         self.unsubs.append(self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _on_stop))
         self._tick(now)
         self.schedule_save()
+
+    # ------------------------------------------------------------ změny, které neudělala integrace
+    def _watch_settings(self, now: datetime) -> None:
+        eids = self.plc_entities()
+        watched = set(eids)
+
+        @callback
+        def _setting(event: Event) -> None:
+            self._observe(dt_util.utcnow(), event.data["entity_id"], event.data.get("new_state"))
+
+        @callback
+        def _called(event: Event) -> None:
+            if event.context.id == self.ctx.id:
+                return
+            ids = (event.data.get("service_data") or {}).get("entity_id") or []
+            for eid in [ids] if isinstance(ids, str) else ids:
+                if eid in watched:
+                    self.ha_calls[eid] = (dt_util.utcnow(), "ha" if event.context.user_id else "auto")
+
+        for eid in eids:
+            self._observe(now, eid, self.hass.states.get(eid))
+        self.unsubs.append(async_track_state_change_event(self.hass, eids, _setting))
+        self.unsubs.append(self.hass.bus.async_listen(EVENT_CALL_SERVICE, _called))
+
+    def _observe(self, now: datetime, eid: str, st: State | None) -> None:
+        v = parse_state(st)
+        if v is None:                                        # nedostupná: poslední známá hodnota zůstává
+            return
+        known = self.opt.st["known"]
+        first, old = eid not in known, known.get(eid)
+        known[eid] = v
+        if first or same_value(old, v) or self._own_change(now, eid, v):
+            return
+        t, by = self.ha_calls.get(eid, (None, ""))
+        self.opt.note_manual(now, {
+            "eid": eid, "name": st.name, "unit": st.attributes.get("unit_of_measurement") or "", "from": old, "to": v,
+            "by": by if t and now - t < timedelta(seconds=WRITE_TIMEOUT) else "plc"})
+
+    def _own_change(self, now: datetime, eid: str, v: Any) -> bool:
+        """Je nová hodnota výsledkem (nebo mezikrokem) zápisu integrace?"""
+        if eid in self.inflight or any(self.ents.get(k) == eid for k in self.inflight):
+            return True
+        rec = next((w for w in reversed(self.opt.st["writelog"]) if w["eid"] == eid), None)
+        man = next((m for m in reversed(self.opt.st["manlog"]) if m["eid"] == eid), None)
+        if not rec or man and man["t"] > rec["t"]:
+            return False
+        if same_value(v, rec["to"]):
+            return True
+        end, a, b = self.write_end.get(eid), rec["from"], rec["to"]
+        return (end is not None and now - end < OWN_TAIL and isinstance(v, float) and isinstance(a, (int, float))
+                and min(a, b) < v < max(a, b))
 
     async def async_stop(self) -> None:
         for u in self.unsubs:
@@ -197,6 +260,9 @@ class Runtime:
             if key not in self.ents:
                 continue
             have = vals.get(key)
+            if have is None:                                 # nenačtená (start HA, výpadek): nevíme, jestli je co měnit
+                pending += 1
+                continue
             if key in ("korekce", "w_hi", "w_lo", "o_lo", "o_hi"):
                 same = have is not None and abs(have - want) < 0.5
             else:
@@ -231,7 +297,10 @@ class Runtime:
             have = parse_state(st)
             if have == want or isinstance(have, float) and isinstance(want, (int, float)) and abs(have - want) < 0.05:
                 continue
-            if job["tries"].get(eid, 0) >= 4 and eid not in self.inflight:
+            if have is None and st is not None and now - datetime.fromisoformat(job["t"]) < JOB_MAX:
+                left += 1                                    # počkat, až se hodnota načte
+                continue
+            if (have is None or job["tries"].get(eid, 0) >= 4) and eid not in self.inflight:
                 failed.append((st.name if st else eid))
                 continue
             left += 1
@@ -266,17 +335,18 @@ class Runtime:
             if rec:
                 rec.update(ok=False, err=(str(err) or type(err).__name__)[:200])
         finally:
+            self.write_end[eid] = dt_util.utcnow()
             self.inflight.discard(key)
 
     async def _call(self, eid: str, value: Any) -> None:
         domain = eid.split(".", 1)[0]
         if domain == "number":
             # Teco WEB převede hodnotu na stisky šipek (stejně jako teco_web.step)
-            await self.hass.services.async_call("number", "set_value", {"entity_id": eid, "value": float(value)}, blocking=True)
+            await self.hass.services.async_call("number", "set_value", {"entity_id": eid, "value": float(value)}, blocking=True, context=self.ctx)
         elif domain in ("switch", "input_boolean"):
-            await self.hass.services.async_call(domain, "turn_on" if value else "turn_off", {"entity_id": eid}, blocking=True)
+            await self.hass.services.async_call(domain, "turn_on" if value else "turn_off", {"entity_id": eid}, blocking=True, context=self.ctx)
         elif domain == "select":
-            await self.hass.services.async_call("select", "select_option", {"entity_id": eid, "option": value}, blocking=True)
+            await self.hass.services.async_call("select", "select_option", {"entity_id": eid, "option": value}, blocking=True, context=self.ctx)
 
     def _events(self) -> None:
         from homeassistant.components import persistent_notification
@@ -443,6 +513,7 @@ class Runtime:
             "phase": st["phase"], "pending": st["pending"], "levers": levers, "curve": st["curve"],
             "cap_min_out": self.opt.cap_min_out(), "safe_until": st["safe_until"], "exp": st["exp"],
             "exp_arm": self.opt.exp_arm(now), "originals": st["originals"], "writes": self.opt.writes_today(now), "writelog": st["writelog"][-150:][::-1],
+            "manual": st["manlog"][-150:][::-1],
             "baseline": base, "baseline_start": st["baseline_start"], "baseline_end": st["baseline_end"],
             "recent": recent, "today": self.snap.get("today"),
             "h24": self.snap.get("h24"), "days": days, "hours": hours, "log": st["log"][-80:][::-1],
