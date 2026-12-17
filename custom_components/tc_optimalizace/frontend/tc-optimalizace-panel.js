@@ -1,5 +1,7 @@
-// Panel „TČ Optimalizace“ (postranní menu HA). Čistý web component bez závislostí.
+// Panel „TČ Optimalizace“ (postranní menu HA) a stejná karta do libovolného dashboardu (custom:tc-optimalizace-card).
+// Čistý web component bez závislostí.
 const DOMAIN = "tc_optimalizace";
+const NARROW = 600;      // užší panel má menší okraje
 
 const fmt = (v, d = 1, unit = "") =>
   v === null || v === undefined || Number.isNaN(v) ? "—" : `${Number(v).toLocaleString("cs-CZ", { minimumFractionDigits: d, maximumFractionDigits: d })}${unit ? " " + unit : ""}`;
@@ -17,6 +19,27 @@ const C = {
   house: "#78909c",   // dům a ostatní
 };
 const dot = (c) => `<i class="dot" style="background:${c}"></i>`;
+
+// Zvýraznění: spoušť má data-hl="klíč klíč2", značky v grafu a řádky tabulek mají data-s="klíče"; platí v rámci jedné karty
+// (data-in = jiná karta, na kterou se po kliknutí přejde). Najetí myší zvýrazní dočasně, kliknutí natrvalo.
+const leg = (hl, c, name) => `<button class="leg" data-hl="${hl}">${c ? dot(c) : ""}${name}</button>`;
+const kpi = (v, l, hl, into) => `<div class="kpi" ${hl ? `data-hl="${hl}"${into ? ` data-in="${into}"` : ""} role="button" tabindex="0"` : ""}><div class="v">${v}</div><div class="l">${l}${hl && into ? ' <span class="go">v grafu ›</span>' : ""}</div></div>`;
+const kset = (name, c, items) => `<div class="set" style="border-color:${c}"><h3>${name}</h3><div class="kpis">${items.join("")}</div></div>`;
+const hm = (t) => new Date(t).toLocaleTimeString("cs-CZ", { hour: "2-digit", minute: "2-digit" });
+const dayKey = (t) => new Date(t).toLocaleDateString("sv-SE");
+// dělení osy na kulaté hodnoty
+const nice = (max, n = 4, min = 0) => {
+  const raw = max / n, p = 10 ** Math.floor(Math.log10(raw)), f = raw / p;
+  const step = Math.max(min, (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p);
+  return { step, top: Math.ceil(max / step - 1e-9) * step };
+};
+const HOWTO = `Panel jde vložit do kteréhokoli dashboardu jako karta:
+
+1. Otevřete dashboard (třeba Tepelné čerpadlo) a nahoře zapněte úpravy (tužka).
+2. Tlačítkem + přidejte novou záložku, pojmenujte ji a jako typ zobrazení vyberte Panel (jedna karta).
+3. V nové záložce dejte Přidat kartu a vyhledejte „TČ Optimalizace“.
+
+Záložku pak jde upravovat i přesunout do jiného panelu jako každou jinou. Když karta v seznamu není, zavřete a znovu otevřete aplikaci.`;
 
 const KIND = {
   safety: ["Pojistka", "var(--error-color, #db4437)"],
@@ -105,19 +128,117 @@ class TcOptimalizacePanel extends HTMLElement {
     this._data = null;
     this._err = null;
     this._open = new Set();      // rozbalené zálohy a změny (zůstanou i po obnovení dat)
+    this._pin = {};              // zvýraznění zapnuté kliknutím: id karty → klíče
+    this._hover = null;          // zvýraznění pod myší: [id karty, klíče]
+    this._events();
   }
+  get _card() { return false; }
   set hass(h) {
     const first = !this._hass;
     this._hass = h;
-    if (first) this._load();
+    if (first) this._load(); else this._menuBtn();
   }
-  set narrow(n) { this._narrow = n; }
+  set narrow(n) { this._narrow = n; this._menuBtn(); }
   set panel(p) { this._panel = p; }
+  // tlačítko postranního menu jako v ostatních panelech: na telefonu, nebo když je menu skryté
+  _menuBtn() {
+    const b = this.shadowRoot.getElementById("sidebar");
+    const narrow = this._narrow ?? matchMedia("(max-width: 870px)").matches;
+    if (b) b.hidden = !(narrow || this._hass?.dockedSidebar === "always_hidden");
+  }
+  // šířka grafu v pixelech: graf se kreslí 1:1, aby popisky zůstaly čitelné i na telefonu
+  _chartW() {
+    const w = Math.min(this.clientWidth || 1000, 1400);
+    return Math.max(240, w - (w < NARROW ? 2 * 8 + 2 * 12 : 2 * 16 + 2 * 16) - 2);
+  }
+
+  _events() {
+    const root = this.shadowRoot;
+    const trigger = (el) => el?.closest?.("[data-hl]");
+    const cardOf = (el) => el.dataset.in || el.closest(".card")?.id;
+    const point = (e) => {
+      // při tažení prstem míří události pořád na první prvek, proto se hledá prvek pod prstem
+      const el = e.pointerType === "mouse" ? e.composedPath()[0] : root.elementFromPoint(e.clientX, e.clientY);
+      const hit = el?.closest?.("[data-tip]") || null;
+      if (hit !== this._tipEl) this._tip(hit);
+      if (e.pointerType !== "mouse") return;
+      const t = trigger(el), key = t && !t.dataset.in ? [cardOf(t), t.dataset.hl] : null;
+      if (String(key) !== String(this._hover)) { this._hover = key; this._mark(); }
+    };
+    root.addEventListener("pointermove", point);
+    root.addEventListener("pointerdown", point);
+    this.addEventListener("pointerleave", (e) => {
+      if (e.pointerType !== "mouse") return;
+      this._tip(null);
+      this._hover = null;
+      this._mark();
+    });
+    root.addEventListener("click", (e) => {
+      const menu = root.getElementById("menu");
+      if (menu && !e.target.closest?.("#more")) menu.hidden = true;
+      const t = trigger(e.target);
+      if (!t) {                                    // klepnutí do grafu zruší zvýraznění
+        const g = e.target.closest?.("svg.chart");
+        if (g) { delete this._pin[g.closest(".card").id]; this._mark(); }
+        return;
+      }
+      const id = cardOf(t), hl = t.dataset.hl;
+      if (!t.dataset.in && this._pin[id] === hl) { delete this._pin[id]; this._hover = null; } else this._pin[id] = hl;
+      this._mark();
+      if (t.dataset.in) this._goto(id);
+    });
+    root.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && root.getElementById("menu")) root.getElementById("menu").hidden = true;
+      if ((e.key === "Enter" || e.key === " ") && e.target.getAttribute?.("role") === "button") { e.preventDefault(); e.target.click(); }
+    });
+  }
+  _goto(id) { this.shadowRoot.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" }); }
+  _mark() {
+    this.shadowRoot.querySelectorAll(".card[id]").forEach((card) => {
+      const pin = this._pin[card.id], now = this._hover?.[0] === card.id ? this._hover[1] : pin;
+      const keys = now ? now.split(" ") : [];
+      card.querySelectorAll("[data-s]").forEach((el) => el.classList.toggle("lit", keys.some((k) => el.dataset.s.split(" ").includes(k))));
+      // když v grafu není co zvýraznit (třeba dnes ještě neběžel žádný ohřev), nic se neztlumí
+      card.querySelectorAll("svg.chart").forEach((g) => g.classList.toggle("dim", !!g.querySelector(".m.lit")));
+      card.querySelectorAll(".leg,.kpi[data-hl]:not([data-in])").forEach((el) => {
+        el.classList.toggle("pin", el.dataset.hl === pin);
+        el.setAttribute("aria-pressed", el.dataset.hl === pin);
+      });
+    });
+  }
+  // bublina s hodnotami nad místem v grafu
+  _tip(el) {
+    const tip = this.shadowRoot.getElementById("tip");
+    this._tipEl?.classList.remove("cur");
+    this._tipEl = el;
+    if (!tip) return;
+    tip.hidden = !el;
+    if (!el) return;
+    el.classList.add("cur");
+    tip.textContent = el.dataset.tip;
+    const h = this.getBoundingClientRect(), b = el.getBoundingClientRect(), w = tip.offsetWidth;
+    tip.style.left = `${Math.max(8, Math.min(h.width - w - 8, b.left - h.left + b.width / 2 - w / 2))}px`;
+    const above = b.top - tip.offsetHeight - 6;
+    tip.style.top = `${(above > 60 ? above : b.bottom + 6) - h.top}px`;
+  }
+  _nav(path) {
+    history.pushState(null, "", path);
+    window.dispatchEvent(new CustomEvent("location-changed", { detail: { replace: false } }));
+  }
   connectedCallback() {
+    this._ro = new ResizeObserver(() => {
+      if (this._drawn && Math.abs(this._chartW() - this._drawn) > 1 && !this._busy()) this._render();
+    });
+    this._ro.observe(this);
     this._timer = setInterval(() => this._load(), 60000);
     if (this._hass) this._load();
   }
-  disconnectedCallback() { clearInterval(this._timer); }
+  disconnectedCallback() { clearInterval(this._timer); this._ro?.disconnect(); }
+  // nepřerušit dotaz, psaní a otevřenou nabídku
+  _busy() {
+    const m = this.shadowRoot.getElementById("menu");
+    return this._asking || this.shadowRoot.activeElement?.id === "bname" || (m && !m.hidden);
+  }
 
   async _load() {
     if (!this._hass) return;
@@ -127,7 +248,7 @@ class TcOptimalizacePanel extends HTMLElement {
     } catch (e) {
       this._err = e.message || String(e);
     }
-    if (this._asking || this.shadowRoot?.activeElement?.id === "bname") return;     // nepřerušit dotaz a psaní
+    if (this._busy()) return;
     this._render();
   }
   // dotaz přímo v panelu: okna confirm() některé aplikace a vložené prohlížeče nepodporují
@@ -137,7 +258,7 @@ class TcOptimalizacePanel extends HTMLElement {
       box.className = "ask";
       box.setAttribute("role", "dialog");
       box.setAttribute("aria-modal", "true");
-      box.innerHTML = `<div><p>${esc(text)}</p><div class="modes"><button data-a="1" class="${yes === "OK" ? "" : "no"}">${esc(yes)}</button>${yes === "OK" ? "" : '<button data-a="0">Zrušit</button>'}</div></div>`;
+      box.innerHTML = `<div><p style="white-space:pre-line">${esc(text)}</p><div class="modes"><button data-a="1" class="${yes === "OK" ? "" : "no"}">${esc(yes)}</button>${yes === "OK" ? "" : '<button data-a="0">Zrušit</button>'}</div></div>`;
       const end = (v) => { box.remove(); this._asking = null; done(v); };
       box.addEventListener("click", (e) => {
         const a = e.target.dataset?.a;
@@ -170,9 +291,15 @@ class TcOptimalizacePanel extends HTMLElement {
     const d = this._data;
     const admin = this._hass?.user?.is_admin;
     const css = `
-      :host{display:block;background:var(--primary-background-color);color:var(--primary-text-color);min-height:100vh;font-family:var(--paper-font-body1_-_font-family, Roboto, sans-serif)}
-      header{display:flex;align-items:center;gap:12px;padding:0 16px;height:56px;background:var(--app-header-background-color,var(--primary-color));color:var(--app-header-text-color,#fff)}
-      header h1{font-size:20px;font-weight:400;margin:0;flex:1}
+      :host{display:block;position:relative;${this._card ? "" : "background:var(--primary-background-color);min-height:100vh;"}color:var(--primary-text-color);font-family:var(--paper-font-body1_-_font-family, Roboto, sans-serif)}
+      [hidden]{display:none!important}
+      header{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:8px;padding:var(--safe-area-inset-top,0px) 8px 0;height:56px;background:var(--app-header-background-color,var(--primary-color));color:var(--app-header-text-color,#fff)}
+      header h1{font-size:20px;font-weight:400;margin:0 8px;flex:1}
+      header .ico{width:48px;height:48px;padding:12px;border:none;background:none;color:inherit;border-radius:50%}
+      #menu{position:absolute;right:8px;top:100%;background:var(--card-background-color);color:var(--primary-text-color);border:1px solid var(--divider-color);border-radius:12px;box-shadow:0 4px 16px rgba(0,0,0,.35);padding:6px;display:flex;flex-direction:column;min-width:230px}
+      #menu button{border:none;background:none;text-align:left;padding:12px}
+      #menu button:hover{background:var(--secondary-background-color)}
+      .card{scroll-margin-top:${this._card ? 120 : 72}px}
       .wrap{padding:16px;max-width:1400px;margin:0 auto;display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(min(max(420px,calc(50% - 8px)),100%),1fr))}
       .card{min-width:0}
       .card{background:var(--card-background-color);border-radius:var(--ha-card-border-radius,12px);box-shadow:var(--ha-card-box-shadow,none);border:1px solid var(--divider-color);padding:16px}
@@ -215,7 +342,7 @@ class TcOptimalizacePanel extends HTMLElement {
       .set{border-left:4px solid;padding-left:12px;margin-top:14px}
       .set h3{font-size:14px;font-weight:500;margin:0 0 8px}
       .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
-      .kpi{background:var(--secondary-background-color);border-radius:10px;padding:10px}
+      .kpi{background:var(--secondary-background-color);border:1px solid transparent;border-radius:10px;padding:10px}
       .kpi .v{font-size:22px;font-weight:500}
       .kpi .l{font-size:12px;color:var(--secondary-text-color)}
       table{width:100%;border-collapse:collapse;font-size:14px}
@@ -227,16 +354,65 @@ class TcOptimalizacePanel extends HTMLElement {
       .log{max-height:360px;overflow:auto}
       .log div{padding:6px 0;border-bottom:1px solid var(--divider-color);font-size:13px}
       .tag{font-size:11px;padding:1px 6px;border-radius:6px;color:#fff;margin-right:6px}
-      svg text{fill:var(--secondary-text-color);font-size:11px}
-      .legend{display:flex;gap:14px;font-size:12px;color:var(--secondary-text-color);margin-top:6px;flex-wrap:wrap}
-      .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;vertical-align:middle}
+      svg.chart{display:block;touch-action:pan-y;overflow:visible}
+      svg.chart text{fill:var(--primary-text-color);opacity:.8;font-size:13px}
+      svg.chart .cap{font-size:12px;opacity:.65}
+      .m{transition:opacity .15s} svg.dim .m{opacity:.15} svg.dim .m.lit{opacity:1}
+      .x{visibility:hidden} .x.lit{visibility:visible}
+      .hit{fill:var(--primary-text-color);fill-opacity:0} .hit.cur{fill-opacity:.12} .hit[data-hl]{cursor:pointer}
+      tr[data-hl],.log [data-hl]{cursor:pointer} tr.lit td{background:var(--secondary-background-color)}
+      #tip{position:absolute;z-index:6;pointer-events:none;white-space:pre-line;max-width:260px;font-size:13px;line-height:1.45;padding:8px 10px;border-radius:8px;background:var(--card-background-color);color:var(--primary-text-color);border:1px solid var(--divider-color);box-shadow:0 2px 10px rgba(0,0,0,.35)}
+      #tip::first-line{font-weight:500}
+      .legend{display:flex;gap:6px;font-size:13px;color:var(--secondary-text-color);margin-top:8px;flex-wrap:wrap;align-items:center}
+      .leg{font-size:13px;padding:5px 10px;border-radius:14px;text-align:left}
+      .leg:hover,.kpi[data-hl]:hover{border-color:var(--primary-color)} .leg.pin,.kpi.pin{border-color:var(--primary-color);box-shadow:inset 0 0 0 1px var(--primary-color)}
+      .kpi[data-hl]{cursor:pointer}
+      .go{color:var(--primary-color);white-space:nowrap}
+      :focus-visible{outline:2px solid var(--primary-color);outline-offset:2px}
+      button.chip{border:none;padding:4px 10px;font-size:12px}
+      ${this.clientWidth && this.clientWidth < NARROW ? ".wrap{padding:8px;gap:8px} .card{padding:12px} .kpis{grid-template-columns:repeat(auto-fit,minmax(112px,1fr))}" : ""}
       .err{color:var(--error-color)}
     `;
     let body;
     if (this._err) body = `<div class="wrap"><div class="card wide err">Chyba: ${esc(this._err)}</div></div>`;
     else if (!d) body = `<div class="wrap"><div class="card wide">Načítám…</div></div>`;
     else body = `<div class="wrap">${this._status(d, admin)}${this._kpis(d)}${this._daysChart(d)}${this._hoursChart(d)}${this._an(d)}${this._dhw(d)}${this._levers(d)}${this._curve(d)}${this._summer(d)}${this._compare(d)}${this._history(d)}${this._dyn(d)}${this._night(d)}${this._backups(d, admin)}${this._log(d)}${this._about(d)}</div>`;
-    this.shadowRoot.innerHTML = `<style>${css}</style><header><h1>TČ Optimalizace</h1></header>${body}`;
+    const ico = (path) => `<svg viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="${path}"/></svg>`;
+    const head = this._card ? "" : `<header><button class="ico" id="sidebar" aria-label="Postranní menu" hidden>${ico("M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z")}</button><h1>TČ Optimalizace</h1>
+      <button class="ico" id="more" aria-label="Další možnosti" aria-haspopup="menu">${ico("M12 8a2 2 0 1 0 0-4 2 2 0 0 0 0 4m0 2a2 2 0 1 0 0 4 2 2 0 0 0 0-4m0 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4")}</button>
+      <div id="menu" role="menu" hidden><button role="menuitem" data-menu="reload">Obnovit data</button><button role="menuitem" data-menu="howto">Přidat do jiného panelu…</button>
+        <button role="menuitem" data-menu="backups">Zálohy nastavení</button><button role="menuitem" data-menu="log">Záznam změn</button>
+        ${admin ? '<button role="menuitem" data-menu="config">Nastavení integrace</button>' : ""}</div></header>`;
+    // posunuté tabulky zůstanou po překreslení na místě
+    const scrolls = () => {
+      const n = {};
+      return [...this.shadowRoot.querySelectorAll(".scroll,.log")].map((el) => {
+        const k = el.closest(".card")?.querySelector("h2")?.textContent;
+        n[k] = (n[k] || 0) + 1;
+        return [k + n[k], el];
+      });
+    };
+    const pos = new Map(scrolls().map(([k, el]) => [k, [el.scrollLeft, el.scrollTop]]));
+    this._drawn = this._chartW();
+    this._tipEl = null;
+    this.shadowRoot.innerHTML = `<style>${css}</style>${head}${body}<div id="tip" role="status" hidden></div>`;
+    scrolls().forEach(([k, el]) => { if (pos.has(k)) [el.scrollLeft, el.scrollTop] = pos.get(k); });
+    this._menuBtn();
+    this._mark();
+    this.shadowRoot.getElementById("sidebar")?.addEventListener("click", () =>
+      this.dispatchEvent(new CustomEvent("hass-toggle-menu", { bubbles: true, composed: true })));
+    this.shadowRoot.getElementById("more")?.addEventListener("click", () => {
+      const m = this.shadowRoot.getElementById("menu");
+      m.hidden = !m.hidden;
+    });
+    this.shadowRoot.querySelectorAll("[data-menu]").forEach((b) => b.addEventListener("click", () => {
+      this.shadowRoot.getElementById("menu").hidden = true;
+      const a = b.dataset.menu;
+      if (a === "reload") this._load();
+      else if (a === "howto") this._ask(HOWTO, "OK");
+      else if (a === "config") this._nav(`/config/integrations/integration/${DOMAIN}`);
+      else this._goto(a);
+    }));
     this.shadowRoot.querySelectorAll("[data-act]").forEach((b) =>
       b.addEventListener("click", () => this._act(b.dataset.act, { ...(b.dataset.mode ? { mode: b.dataset.mode } : {}), ...(b.dataset.id ? { backup_id: Number(b.dataset.id) } : {}) })));
     this.shadowRoot.getElementById("bname")?.addEventListener("input", (e) => { this._bname = e.target.value; });
@@ -247,7 +423,7 @@ class TcOptimalizacePanel extends HTMLElement {
         this._render();
       }));
     this.shadowRoot.querySelectorAll("[data-goto]").forEach((b) =>
-      b.addEventListener("click", () => this.shadowRoot.getElementById(b.dataset.goto)?.scrollIntoView({ behavior: "smooth", block: "start" })));
+      b.addEventListener("click", () => this._goto(b.dataset.goto)));
   }
 
   _status(d, admin) {
@@ -277,7 +453,8 @@ class TcOptimalizacePanel extends HTMLElement {
       ${safe}<span class="chip">Venku teď ${fmt(v.out)} °C, průměr 24 h ${fmt(d.out24)} °C (pásmo ${esc(d.band)})</span>
       <span class="chip">Korekce teď: ${fmt(v.korekce, 0)} °C</span>
       <span class="chip">Noční režim (omezení výkonu): ${v.night ? "zapnut" : "vypnut"}</span>
-      <span class="chip">Zápisů do PLC dnes: ${d.writes?.n ?? 0}</span>
+      <button class="chip" data-open="writes" aria-expanded="${this._open.has("writes")}">${this._open.has("writes") ? "▾" : "▸"} Zápisů do PLC dnes: ${d.writes?.n ?? 0}</button>
+      ${this._open.has("writes") ? this._writes(d) : ""}
       <div style="margin-top:12px"><button class="link" data-open="how">Jak se rozhoduje, co je lepší?</button>
       ${this._open.has("how") ? `<ul class="f" style="margin-top:8px">
         <li>Mění se vždy jen jedna věc. Dny se změnou se střídají se dny bez ní (u TUV po třech dnech, první se nepočítá), aby rozdíl nezpůsobilo počasí, a hodnotí se jen to, co daná změna může ovlivnit.</li>
@@ -289,6 +466,20 @@ class TcOptimalizacePanel extends HTMLElement {
         <li>Po změně, která pomohla, se zkusí další stupeň. Když se v kole něco zlepšilo, začne další kolo, protože se úpravy navzájem ovlivňují. Kolo bez zlepšení znamená nejlepší nalezené nastavení.</li>
         <li>Když dům s přijatou změnou dvakrát za týden nedrží teplotu, změna se sama vrátí a znovu se zkusí až při dalším prověření.</li>
         <li>Teplota vody se snižuje po 1 °C zvlášť pro každé pásmo venkovní teploty, dokud dům drží teplotu. Z toho se nastaví všechny čtyři body ekvitermní křivky.</li></ul>` : ""}</div></div>`;
+  }
+
+  // zápisy do PLC: co, z čeho na co, proč a jak dopadly
+  _writes(d) {
+    const list = d.writelog || [], today = dayKey(d.now), n = d.writes?.n ?? 0;
+    const state = (w) => (w.ok === true ? '<span class="good">zapsáno</span>' : w.ok === false ? `<span class="bad">nepovedlo se${w.err ? ` (${esc(w.err)})` : ""}</span>` : w.ok === null ? "zapisuje se" : "výsledek neznámý (restart)");
+    const row = (w) => `<div><span class="muted">${dayKey(w.t) === today ? hm(w.t) : tm(w.t)}</span> ${esc(w.name)}: ${showVal(w.from, w.unit)} → <b>${showVal(w.to, w.unit)}</b> · ${state(w)}<span class="sub">${esc(w.why)}</span></div>`;
+    const now = list.filter((w) => dayKey(w.t) === today), old = list.filter((w) => dayKey(w.t) !== today).slice(0, 30);
+    const part = (name, rows) => (rows.length ? `<div class="eh">${name}</div>${rows.map(row).join("")}` : "");
+    const lost = list.length < 150 ? n - now.length : 0;
+    return `<div class="set" style="border-color:${C.house}"><h3>Zápisy do PLC</h3>
+      <div class="muted" style="margin-bottom:6px">Všechny tyto zápisy udělala integrace TČ Optimalizace. Změny, které uděláte sami v TČ nebo v Home Assistantu, se sem nepočítají.</div>
+      ${lost > 0 ? `<div class="muted">Dnešní zápisy bez podrobností: ${lost}. Proběhly před aktualizací na verzi 0.6.0.</div>` : ""}
+      ${now.length || old.length ? `<div class="log">${part("Dnes", now)}${part("Předchozí dny", old)}</div>` : lost > 0 ? "" : '<div class="muted">Zatím žádný zápis.</div>'}</div>`;
   }
 
   // zálohy nastavení: seznam, náhled po kliknutí na datum, obnovení
@@ -327,45 +518,59 @@ class TcOptimalizacePanel extends HTMLElement {
   }
 
   _kpis(d) {
-    const t = d.today || {}, h = d.h24 || {};
-    const k = (v, l) => `<div class="kpi"><div class="v">${v}</div><div class="l">${l}</div></div>`;
-    const v = d.values || {}, w = d.dhw_stats || {};
-    const set = (name, c, items) => `<div class="set" style="border-color:${c}"><h3>${name}</h3><div class="kpis">${items.join("")}</div></div>`;
+    const t = d.today || {}, h = d.h24 || {}, v = d.values || {}, w = d.dhw_stats || {};
+    const days = this._shownDays(d).length >= 2, hours = (d.hours || []).length >= 2;
+    const biv = (d.an?.events || []).some((e) => e.biv_s > 60);
     return `<div class="card wide"><h2>Dnes a posledních 24 h</h2>
-      ${set("Ohřev AN (topení)", C.an, [k(fmt(t.an_starts, 0), "ohřevy AN dnes"), k(fmt(t.an_h, 1, "h"), "doba ohřevu AN dnes"),
-        k(fmt(t.starts_h, 0), "starty TČ pro topení dnes"), k(fmt(h.run_h_avg, 0, "min"), "průměrný běh TČ při topení (24 h)"),
-        k(fmt(h.biv_h_min, 0, "min"), "elektrokotel při topení (24 h)")])}
-      ${set("Ohřev TUV", C.tuv, [k(fmt(t.tuv_starts, 0), "ohřevy TUV dnes"), k(fmt(w.per_day, 1), "ohřevů TUV za den (průměr)"),
-        k(fmt(v.dhw_temp, 1, "°C"), "teplota TUV teď"), k(fmt(v.dhw_set, 0, "°C"), "požadovaná teplota TUV")])}
-      ${set("Teplota nádrže", C.tank, [k(fmt(v.tank, 1, "°C"), "nádrž teď"), k(fmt(v.target, 1, "°C"), "vypočtená teplota vody"),
-        k(fmt(h.tank_min, 0) + "–" + fmt(h.tank_max, 0, "°C"), "nádrž min–max (24 h)")])}
-      ${set("Spotřeba", C.energy, [k(fmt(t.e_tot, 1, "kWh"), "spotřeba dnes"), k(fmt(h.e_tot, 1, "kWh"), "spotřeba za 24 h")])}
-      ${set("Dům a podlaha", C.house, [k(fmt(h.house_mean, 2, "°C"), "teplota v domě (24 h)"), k(fmt(h.out_mean, 1, "°C"), "venku (24 h)"),
-        k(pct(h.pump_duty), "čerpadlo podlahy běží (24 h)")])}</div>`;
+      ${kset("Ohřev TUV", C.tuv, [kpi(fmt(t.tuv_starts, 0), "ohřevy TUV dnes", t.tuv_starts && "tuv-today", "an"), kpi(fmt(w.per_day, 1), "ohřevů TUV za den (průměr)", days && "tuv", "days"),
+        kpi(fmt(v.dhw_temp, 1, "°C"), "teplota TUV teď"), kpi(fmt(v.dhw_set, 0, "°C"), "požadovaná teplota TUV")])}
+      ${kset("Ohřev AN (topení)", C.an, [kpi(fmt(t.an_starts, 0), "ohřevy AN dnes", t.an_starts && "an-today", "an"), kpi(fmt(t.an_h, 1, "h"), "doba ohřevu AN dnes", t.an_starts && "an-today", "an"),
+        kpi(fmt(t.starts_h, 0), "starty TČ pro topení dnes"), kpi(fmt(h.run_h_avg, 0, "min"), "průměrný běh TČ při topení (24 h)"),
+        kpi(fmt(h.biv_h_min, 0, "min"), "elektrokotel při topení (24 h)", biv && "an-biv", "an")])}
+      ${kset("Teplota nádrže", C.tank, [kpi(fmt(v.tank, 1, "°C"), "nádrž teď", hours && "tank-now", "hours"), kpi(fmt(v.target, 1, "°C"), "vypočtená teplota vody"),
+        kpi(fmt(h.tank_min, 0) + "–" + fmt(h.tank_max, 0, "°C"), "nádrž min–max (24 h)", hours && "tank-24", "hours")])}
+      ${kset("Spotřeba", C.energy, [kpi(fmt(t.e_tot, 1, "kWh"), "spotřeba dnes"), kpi(fmt(h.e_tot, 1, "kWh"), "spotřeba za 24 h")])}
+      ${kset("Dům a podlaha", C.house, [kpi(fmt(h.house_mean, 2, "°C"), "teplota v domě (24 h)"), kpi(fmt(h.out_mean, 1, "°C"), "venku (24 h)"),
+        kpi(pct(h.pump_duty), "čerpadlo podlahy běží (24 h)")])}</div>`;
   }
 
   // ohřev akumulační nádrže: časová osa 24 h, obvyklé hodnoty a poslední ohřevy
   _an(d) {
     const a = d.an || {}, s = a.stats || {}, h = d.h24 || {}, ev = a.events || [];
-    const now = new Date(d.now).getTime(), t0 = now - 24 * 3600e3, W = 1000, H = 64;
+    const now = new Date(d.now).getTime(), t0 = now - 24 * 3600e3, W = this._chartW(), BH = 56, H = BH + 30;
     const x = (t) => ((Math.max(t0, Math.min(now, t)) - t0) / (now - t0)) * W;
-    const hm = (t) => new Date(t).toLocaleTimeString("cs-CZ", { hour: "2-digit", minute: "2-digit" });
-    const bar = (start, min, color, name) => {
-      const z = start + min * 60e3;
-      return z < t0 ? "" : `<rect x="${x(start)}" y="4" width="${Math.max(1, x(z) - x(start))}" height="38" fill="${color}"><title>${name} ${hm(start)}–${hm(z)} (${fmt(min, 0)} min)</title></rect>`;
-    };
-    const AN = C.an, TUV = C.tuv;
-    let g = `<rect x="0" y="4" width="${W}" height="38" fill="var(--secondary-background-color)"/>`;
-    (d.dhw_events || []).forEach((e) => { g += bar(new Date(e.t0).getTime(), e.dur || 0, TUV, "Ohřev TUV"); });
-    ev.forEach((e) => { g += bar(new Date(e.t0).getTime(), e.dur, AN, "Ohřev AN"); });
-    if (a.since) g += bar(new Date(a.since).getTime(), (now - new Date(a.since).getTime()) / 60e3, AN, "Ohřev AN (běží)");
-    const first = new Date(t0); first.setMinutes(0, 0, 0);
+    const today = dayKey(now);
+    // oba druhy ohřevů v jedné časové řadě; klíče určují, co se při zvýraznění rozsvítí
+    const evs = [
+      ...(d.dhw_events || []).map((e) => ({ k: "tuv", name: "Ohřev TUV", c: C.tuv, t: new Date(e.t0).getTime(), min: e.dur || 0, more: `${fmt(e.temp0, 1)} → ${fmt(e.tmax, 1, "°C")}`, biv: e.biv_s > 60 })),
+      ...ev.map((e) => ({ k: "an", name: "Ohřev AN", c: C.an, t: new Date(e.t0).getTime(), min: e.dur, more: `nádrž ${fmt(e.tank0, 1)} → ${fmt(e.tank1, 1, "°C")}`, gap: e.gap, biv: e.biv_s > 60 })),
+      ...(a.since ? [{ k: "an", name: "Ohřev AN (běží)", c: C.an, t: new Date(a.since).getTime(), min: (now - new Date(a.since).getTime()) / 60e3, more: "", run: true }] : []),
+    ].map((e) => ({ ...e, z: e.t + e.min * 60e3 })).filter((e) => e.z > t0).sort((p, q) => p.t - q.t);
+    let g = `<rect x="0" y="4" width="${W}" height="${BH}" fill="var(--secondary-background-color)"/>`, extra = "", hits = "";
+    const last = {};
+    evs.forEach((e, i) => {
+      const x0 = x(e.t), x1 = Math.max(x0 + 1.5, x(e.z)), id = `${e.k}-${e.t}`;
+      g += `<rect class="m" data-s="${e.k} ${id}${dayKey(e.t) === today ? ` ${e.k}-today` : ""}${e.biv ? ` ${e.k}-biv` : ""}" x="${x0}" y="4" width="${x1 - x0}" height="${BH}" fill="${e.c}"/>`;
+      // pauza, začátek a konec ohřevu jsou vidět jen při zvýraznění
+      if (last[e.k] && e.t > last[e.k] && (e.k === "tuv" || e.gap != null)) extra += `<rect class="m x" data-s="${e.k}-gap" x="${x(last[e.k])}" y="${BH / 2 - 1}" width="${Math.max(1, x0 - x(last[e.k]))}" height="10" fill="var(--primary-text-color)"/>`;
+      last[e.k] = e.z;
+      if (e.t >= t0) extra += `<rect class="m x" data-s="${e.k}-on" x="${x0 - 1}" y="0" width="2.5" height="${BH + 8}" fill="var(--primary-text-color)"/>`;
+      if (!e.run) extra += `<rect class="m x" data-s="${e.k}-off" x="${x1 - 1}" y="0" width="2.5" height="${BH + 8}" fill="var(--primary-text-color)"/>`;
+      // plocha pro dotyk sahá do půlky mezery k sousedům, úzké ohřevy by prstem nešlo trefit
+      const l = i ? (x(evs[i - 1].z) + x0) / 2 : Math.max(0, x0 - 12), rr = i < evs.length - 1 ? (x1 + x(evs[i + 1].t)) / 2 : Math.min(W, x1 + 12);
+      const tip = [e.name, `${hm(e.t)}–${e.run ? "teď" : hm(e.z)} (${fmt(e.min, 0)} min)`, ...(e.more ? [e.more] : []), ...(e.gap != null ? [`pauza před: ${fmt(e.gap, 0)} min`] : []), ...(e.biv ? ["běžel i elektrokotel"] : [])].join("\n");
+      hits += `<rect class="hit" data-hl="${id}" data-tip="${esc(tip)}" x="${l}" y="0" width="${Math.max(1, rr - l)}" height="${BH + 8}"/>`;
+    });
+    const first = new Date(t0), every = W / 8 > 44 ? 3 : 6;
+    first.setMinutes(0, 0, 0);
     for (let t = first.getTime() + 3600e3; t < now; t += 3600e3) {
-      if (new Date(t).getHours() % 3 === 0 && x(t) > 20 && x(t) < W - 20) g += `<text x="${x(t)}" y="58" text-anchor="middle">${hm(t)}</text>`;
+      const hr = new Date(t).getHours(), main = hr % every === 0;
+      g += `<line x1="${x(t)}" x2="${x(t)}" y1="${BH + 4}" y2="${BH + (main ? 12 : 8)}" stroke="var(--secondary-text-color)"/>`;
+      if (main && x(t) > 18 && x(t) < W - 18) g += `<text x="${x(t)}" y="${BH + 26}" text-anchor="middle">${hr}:00</text>`;
     }
-    const k = (v, l) => `<div class="kpi"><div class="v">${v}</div><div class="l">${l}</div></div>`;
+    g += extra + hits;
     const side = (v) => (v == null ? "—" : `${fmt(Math.abs(v), 1, "°C")} ${v < 0 ? "pod" : "nad"}`);
-    const rows = ev.slice(-12).reverse().map((e) => `<tr><td>${tm(e.t0)}</td><td>${fmt(e.dur, 0)} min</td><td>${fmt(e.gap, 0, e.gap == null ? "" : "min")}</td>
+    const rows = ev.slice(-12).reverse().map((e) => `<tr data-hl="an-${new Date(e.t0).getTime()}" data-s="an-${new Date(e.t0).getTime()}"><td>${tm(e.t0)}</td><td>${fmt(e.dur, 0)} min</td><td>${fmt(e.gap, 0, e.gap == null ? "" : "min")}</td>
       <td>${fmt(e.tank0, 1)} → ${fmt(e.tank1, 1)} °C</td><td>${fmt(e.target0, 1)} °C</td><td>${fmt(e.out, 1)} °C</td><td>${e.biv_s > 60 ? "elektrokotel" : ""}</td></tr>`).join("");
     // stejné ukazatele pro TUV, aby šly oba ohřevy porovnat pod sebou
     const v = d.values || {}, ds = d.dhw_stats || {};
@@ -374,20 +579,19 @@ class TcOptimalizacePanel extends HTMLElement {
     const gap = gaps.length ? gaps[Math.floor(gaps.length / 2)] : null;
     const busy = day.reduce((n, e) => n + (Math.min(now, e.z) - Math.max(t0, e.t)) / 60e3, 0);
     const len = (m) => (m == null ? "—" : m < 90 ? fmt(m, 0, "min") : fmt(m / 60, 1, "h"));
-    const set = (name, c, items) => `<div class="set" style="border-color:${c}"><h3>${name}</h3><div class="kpis">${items.join("")}</div></div>`;
     const sp = ds.set ?? v.dhw_set, off = (t) => (t == null || sp == null ? null : t - sp);
     const state = a.on == null ? "bez dat" : a.on ? `nahřívá se${a.since ? " od " + hm(a.since) : ""}` : "nenahřívá se";
-    return `<div class="card wide"><h2>${dot(C.tuv)}${dot(C.an)}Ohřev TUV a AN</h2>
+    return `<div class="card wide" id="an"><h2>${dot(C.tuv)}${dot(C.an)}Ohřev TUV a AN</h2>
       ${v.dhw == null ? "" : `<span class="chip">TUV teď: ${v.dhw ? "ohřívá se" : "neohřívá se"}</span> `}<span class="chip">AN teď: ${state}</span> <span class="chip">Zdroj AN: ${a.helper ? esc(a.helper) : "výpočet z výkonu, TUV a elektrokotle"}</span>
-      <svg viewBox="0 0 ${W} ${H}" width="100%" style="margin-top:10px">${g}</svg>
-      <div class="legend" style="margin-bottom:10px"><span><i style="background:${AN}"></i>ohřev AN</span><span><i style="background:${TUV}"></i>ohřev TUV</span><span>posledních 24 hodin</span></div>
-      ${set("Ohřev TUV", C.tuv, [k(fmt(day.length, 0), "ohřevů TUV za 24 h"), k(day.length ? fmt(day.reduce((n, e) => n + e.dur, 0) / day.length, 1, "min") : "—", "průměrná délka ohřevu"),
-        k(len(gap), "obvyklá pauza mezi ohřevy"), k(pct(busy / 1440), "času se TUV ohřívá"),
-        k(side(off(ds.temp0_med)), "požadovanou teplotou se ohřev zapíná"), k(side(off(ds.temp1_med)), "požadovanou teplotou se ohřev vypíná")])}
-      ${set("Ohřev AN (topení)", C.an, [k(fmt(h.an_starts, 0), "ohřevů AN za 24 h"), k(fmt(h.an_run_avg, 1, "min"), "průměrná délka ohřevu"),
-        k(fmt(s.gap, 0, "min"), "obvyklá pauza (bez pauz s TUV)"), k(pct(h.an_frac), "času se AN nahřívá"),
-        k(side(s.on_diff), "vypočtenou teplotou se ohřev zapíná"), k(side(s.off_diff), "vypočtenou teplotou se ohřev vypíná")])}
-      ${rows ? `<div class="muted" style="margin-top:12px">Poslední ohřevy AN (ohřevy TUV jsou v kartě níže)</div><table><tr><th>Začátek</th><th>Délka</th><th>Pauza před</th><th>Nádrž</th><th>Vypočtená</th><th>Venku</th><th></th></tr>${rows}</table>` : `<div class="muted" style="margin-top:10px">Jednotlivé ohřevy se začnou zapisovat od instalace této verze.</div>`}
+      <svg class="chart" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="margin-top:10px" role="img" aria-label="Ohřevy TUV a AN za posledních 24 hodin">${g}</svg>
+      <div class="legend" style="margin-bottom:10px">${leg("tuv", C.tuv, "ohřev TUV")}${leg("an", C.an, "ohřev AN")}<span>posledních 24 hodin; kliknutí na popisek, hodnotu nebo řádek tabulky ji zvýrazní v grafu</span></div>
+      ${kset("Ohřev TUV", C.tuv, [kpi(fmt(day.length, 0), "ohřevů TUV za 24 h", "tuv"), kpi(day.length ? fmt(day.reduce((n, e) => n + e.dur, 0) / day.length, 1, "min") : "—", "průměrná délka ohřevu", "tuv"),
+        kpi(len(gap), "obvyklá pauza mezi ohřevy", "tuv-gap"), kpi(pct(busy / 1440), "času se TUV ohřívá", "tuv"),
+        kpi(side(off(ds.temp0_med)), "požadovanou teplotou se ohřev zapíná", "tuv-on"), kpi(side(off(ds.temp1_med)), "požadovanou teplotou se ohřev vypíná", "tuv-off")])}
+      ${kset("Ohřev AN (topení)", C.an, [kpi(fmt(h.an_starts, 0), "ohřevů AN za 24 h", "an"), kpi(fmt(h.an_run_avg, 1, "min"), "průměrná délka ohřevu", "an"),
+        kpi(fmt(s.gap, 0, "min"), "obvyklá pauza (bez pauz s TUV)", "an-gap"), kpi(pct(h.an_frac), "času se AN nahřívá", "an"),
+        kpi(side(s.on_diff), "vypočtenou teplotou se ohřev zapíná", "an-on"), kpi(side(s.off_diff), "vypočtenou teplotou se ohřev vypíná", "an-off")])}
+      ${rows ? `<div class="muted" style="margin-top:12px">Poslední ohřevy AN (ohřevy TUV jsou v kartě níže)</div><div class="scroll"><table><tr><th>Začátek</th><th>Délka</th><th>Pauza před</th><th>Nádrž</th><th>Vypočtená</th><th>Venku</th><th></th></tr>${rows}</table></div>` : `<div class="muted" style="margin-top:10px">Jednotlivé ohřevy se začnou zapisovat od instalace této verze.</div>`}
       <div class="muted" style="margin-top:8px">Ohřev AN nemá vlastní vypínač, zapíná ho regulace podle teploty nádrže. Integrace ho ovlivňuje nepřímo: korekcí ekvitermy (širší hystereze), omezením výkonu a teplotou vody.</div></div>`;
   }
 
@@ -448,67 +652,75 @@ class TcOptimalizacePanel extends HTMLElement {
       <div class="log scroll" style="max-height:560px"><table class="tt"><tr><th>Změna</th><th class="l">Co se změnilo</th><th>Začátek</th><th class="l">Lepší</th><th class="l">Horší</th><th>Skóre</th><th>Výsledek</th></tr>${rows}</table></div></div>`;
   }
 
+  _shownDays(d) { return (d.days || []).filter((x) => x.hours >= 6).slice(-45); }
+
   _daysChart(d) {
-    const days = (d.days || []).filter((x) => x.hours >= 6).slice(-45);
-    if (days.length < 2) return `<div class="card wide"><h2>Vývoj po dnech</h2><div class="muted">Graf se zobrazí po dvou dnech měření.</div></div>`;
-    const W = 1000, H = 260, L = 40, R = 50, T = 14, B = 34;
-    const n = days.length, bw = (W - L - R) / n;
-    const maxS = Math.max(5, ...days.map((x) => x.an_starts + x.tuv_starts));
-    const epd = days.map((x) => x.e_per_dd).filter((v) => v != null);
-    const maxE = Math.max(0.1, ...epd) * 1.15;
-    const y1 = (v) => T + (H - T - B) * (1 - v / maxS), y2 = (v) => T + (H - T - B) * (1 - v / maxE);
-    let s = "";
-    for (let i = 0; i <= 4; i++) {
-      const v = (maxS / 4) * i, y = y1(v);
-      s += `<line x1="${L}" x2="${W - R}" y1="${y}" y2="${y}" stroke="var(--divider-color)"/><text x="${L - 6}" y="${y + 4}" text-anchor="end">${Math.round(v)}</text><text x="${W - R + 6}" y="${y + 4}">${((maxE / 4) * i).toFixed(2)}</text>`;
-    }
-    const idx = Object.fromEntries(days.map((x, i) => [x.date, i]));
-    (d.log || []).filter((e) => ["experiment", "curve", "approved", "auto", "safety"].includes(e.kind)).forEach((e) => {
-      const ds = new Date(e.t).toLocaleDateString("sv-SE");
-      if (idx[ds] === undefined) return;
-      const x = L + bw * idx[ds] + bw / 2;
-      s += `<line x1="${x}" x2="${x}" y1="${T}" y2="${H - B}" stroke="var(--secondary-text-color)" stroke-dasharray="3 3"><title>${esc(tm(e.t) + " " + e.msg)}</title></line>`;
-    });
+    const days = this._shownDays(d);
+    if (days.length < 2) return `<div class="card wide" id="days"><h2>Vývoj po dnech</h2><div class="muted">Graf se zobrazí po dvou dnech měření.</div></div>`;
+    const W = this._chartW(), H = 280, L = 30, R = 40, T = 26, B = 30;
+    const n = days.length, bw = (W - L - R) / n, bottom = H - B;
+    const s1 = nice(Math.max(4, ...days.map((x) => x.an_starts + x.tuv_starts)), 4, 1);
+    const s2 = nice(Math.max(0.1, ...days.map((x) => x.e_per_dd).filter((v) => v != null)), 4);
+    const y1 = (v) => T + (bottom - T) * (1 - v / s1.top), y2 = (v) => T + (bottom - T) * (1 - v / s2.top);
+    let s = `<text class="cap" x="0" y="12">ohřevů za den</text><text class="cap" x="${W}" y="12" text-anchor="end">kWh/°Cd</text>`, hits = "";
+    for (let v = 0; v <= s1.top + 1e-9; v += s1.step) s += `<line x1="${L}" x2="${W - R}" y1="${y1(v)}" y2="${y1(v)}" stroke="var(--divider-color)"/><text x="${L - 6}" y="${y1(v) + 4}" text-anchor="end">${v}</text>`;
+    for (let v = 0; v <= s2.top + 1e-9; v += s2.step) s += `<text x="${W - R + 5}" y="${y2(v) + 4}">${fmt(v, 2)}</text>`;
+    const chg = {};
+    (d.log || []).filter((e) => ["experiment", "curve", "approved", "auto", "safety"].includes(e.kind)).forEach((e) => (chg[dayKey(e.t)] ??= []).push(e));
+    const every = Math.ceil((n * 46) / (W - L - R));
     days.forEach((x, i) => {
-      const xx = L + bw * i + bw * 0.15, w = bw * 0.7;
-      const yh = y1(x.an_starts), yd = y1(x.an_starts + x.tuv_starts);
-      s += `<rect x="${xx}" y="${yh}" width="${w}" height="${H - B - yh}" fill="${C.an}"><title>${x.date}: ${x.an_starts} ohřevů AN, ${x.tuv_starts} ohřevů TUV, ${fmt(x.e_tot)} kWh, venku ${fmt(x.out_mean)} °C</title></rect>`;
-      s += `<rect x="${xx}" y="${yd}" width="${w}" height="${yh - yd}" fill="${C.tuv}"><title>${x.date}: ${x.tuv_starts} ohřevů TUV</title></rect>`;
-      if (x.cap_frac > 0.3) s += `<rect x="${xx}" y="${H - B + 2}" width="${w}" height="4" fill="${C.cap}"><title>omezení výkonu</title></rect>`;
-      if (i % Math.ceil(n / 12) === 0) s += `<text x="${xx + w / 2}" y="${H - 8}" text-anchor="middle">${x.date.slice(8, 10)}.${x.date.slice(5, 7)}.</text>`;
+      const x0 = L + bw * i, xx = x0 + bw * 0.15, w = bw * 0.7, mid = x0 + bw / 2, key = `d-${x.date}`;
+      const yh = y1(x.an_starts), yd = y1(x.an_starts + x.tuv_starts), name = `${Number(x.date.slice(8, 10))}.${Number(x.date.slice(5, 7))}.`;
+      s += `<rect class="m" data-s="an ${key}" x="${xx}" y="${yh}" width="${w}" height="${bottom - yh}" fill="${C.an}"/><rect class="m" data-s="tuv ${key}" x="${xx}" y="${yd}" width="${w}" height="${yh - yd}" fill="${C.tuv}"/>`;
+      if (x.cap_frac > 0.3) s += `<rect class="m" data-s="cap ${key}" x="${xx}" y="${bottom + 2}" width="${w}" height="5" fill="${C.cap}"/>`;
+      if (chg[x.date]) s += `<line class="m" data-s="chg ${key}" x1="${mid}" x2="${mid}" y1="${T - 6}" y2="${bottom}" stroke="var(--primary-text-color)" stroke-width="1.5" stroke-dasharray="3 3"/>`;
+      if (i % every === 0 && mid < W - 18) s += `<text x="${mid}" y="${H - 6}" text-anchor="middle">${name}</text>`;
+      const ch = (chg[x.date] || []).map((e) => `• ${e.msg.length > 90 ? e.msg.slice(0, 88) + "…" : e.msg}`);
+      const tip = [name, `ohřevy AN ${x.an_starts}×, TUV ${x.tuv_starts}×`, `spotřeba ${fmt(x.e_tot, 1, "kWh")}${x.e_per_dd == null ? "" : ` (topení ${fmt(x.e_per_dd, 2)} kWh/°Cd)`}`,
+        `venku ${fmt(x.out_mean, 1, "°C")}, dům ${fmt(x.house_mean, 1, "°C")}`, ...(x.cap_frac > 0.3 ? ["omezený výkon"] : []), ...ch.slice(0, 3), ...(ch.length > 3 ? [`a další (${ch.length - 3})`] : [])].join("\n");
+      hits += `<rect class="hit" data-tip="${esc(tip)}" x="${x0}" y="${T - 6}" width="${bw}" height="${bottom - T + 14}"/>`;
     });
-    const pts = days.map((x, i) => (x.e_per_dd == null ? null : `${L + bw * i + bw / 2},${y2(x.e_per_dd)}`)).filter(Boolean).join(" ");
-    s += `<polyline points="${pts}" fill="none" stroke="${C.energy}" stroke-width="2.5"/>`;
-    return `<div class="card wide"><h2>Vývoj po dnech</h2><svg viewBox="0 0 ${W} ${H}" width="100%">${s}</svg>
-      <div class="legend"><span>${dot(C.an)}ohřevy AN (topení) za den</span><span>${dot(C.tuv)}ohřevy TUV za den</span>
-      <span>${dot(C.energy)}spotřeba topení na denostupeň (pravá osa, kWh/°Cd)</span><span>${dot(C.cap)}den s omezením výkonu</span><span>čárkovaně = změna nastavení</span></div></div>`;
+    const pts = days.map((x, i) => (x.e_per_dd == null ? null : [L + bw * i + bw / 2, y2(x.e_per_dd), x.date])).filter(Boolean);
+    s += `<polyline class="m" data-s="e" points="${pts.map((p) => `${p[0]},${p[1]}`).join(" ")}" fill="none" stroke="${C.energy}" stroke-width="2.5"/>`
+      + pts.map((p) => `<circle class="m" data-s="e d-${p[2]}" cx="${p[0]}" cy="${p[1]}" r="3" fill="${C.energy}"/>`).join("");
+    return `<div class="card wide" id="days"><h2>Vývoj po dnech</h2><svg class="chart" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Vývoj po dnech">${s}${hits}</svg>
+      <div class="legend">${leg("an", C.an, "ohřevy AN (topení) za den")}${leg("tuv", C.tuv, "ohřevy TUV za den")}${leg("e", C.energy, "spotřeba topení na denostupeň (pravá osa)")}
+      ${days.some((x) => x.cap_frac > 0.3) ? leg("cap", C.cap, "den s omezením výkonu") : ""}${days.some((x) => chg[x.date]) ? leg("chg", "", "┆ změna nastavení") : ""}</div></div>`;
   }
 
   _hoursChart(d) {
     const hs = d.hours || [];
     if (hs.length < 2) return "";
     // nahoře ohřevy AN a TUV, pod nimi ve vlastním pásu teplota nádrže
-    const W = 1000, L = 40, R = 20, T = 10, H1 = 120, T2 = 160, H2 = 90, H = 280;
+    const W = this._chartW(), L = 34, R = 8, T = 24, H1 = 120, T2 = 184, H2 = 110, H = 342, bottom = T2 + H2;
     const n = hs.length, bw = (W - L - R) / n;
-    const maxS = Math.max(3, ...hs.map((x) => x.an_starts + x.tuv_starts));
+    const s1 = nice(Math.max(3, ...hs.map((x) => x.an_starts + x.tuv_starts)), 4, 1);
     const temps = hs.flatMap((x) => [x.tank_min, x.tank_max]).filter((v) => v != null);
-    const tMin = Math.floor(Math.min(...temps, 25) / 5) * 5, tMax = Math.ceil(Math.max(...temps, 35) / 5) * 5;
-    const y1 = (v) => T + H1 * (1 - v / maxS), yt = (v) => T2 + H2 * (1 - (v - tMin) / (tMax - tMin));
+    const lo = Math.min(...temps, 25), hi = Math.max(...temps, 35), st = hi - lo > 25 ? 10 : 5;
+    const tMin = Math.floor(lo / st) * st, tMax = Math.ceil(hi / st) * st;
+    const y1 = (v) => T + H1 * (1 - v / s1.top), yt = (v) => T2 + H2 * (1 - (v - tMin) / (tMax - tMin));
     const grid = (y, label) => `<line x1="${L}" x2="${W - R}" y1="${y}" y2="${y}" stroke="var(--divider-color)"/><text x="${L - 6}" y="${y + 4}" text-anchor="end">${label}</text>`;
-    let s = "";
-    for (let i = 0; i <= maxS; i++) s += grid(y1(i), i);
-    for (let v = tMin; v <= tMax; v += 5) s += grid(yt(v), v + "°");
+    let s = `<text class="cap" x="0" y="12">zahájených ohřevů za hodinu</text><text class="cap" x="0" y="${T2 - 14}">teplota nádrže °C</text>`, hits = "";
+    for (let i = 0; i <= s1.top; i += s1.step) s += grid(y1(i), i);
+    for (let v = tMin; v <= tMax; v += st) s += grid(yt(v), v + "°");
+    const every = bw * 3 > 44 ? 3 : bw * 6 > 44 ? 6 : 12;
     hs.forEach((x, i) => {
-      const xx = L + bw * i, bx = xx + bw * 0.2, w = bw * 0.6;
-      const tip = `<title>${x.h}:00 – zahájeno ohřevů: AN ${x.an_starts}×, TUV ${x.tuv_starts}×; AN se nahřívá ${pct(x.an_frac)} času, kompresor ${pct(x.comp_frac)}, čerpadlo ${pct(x.pump_duty)}</title>`;
-      const yh = y1(x.an_starts), yd = y1(x.an_starts + x.tuv_starts);
-      if (x.an_starts) s += `<rect x="${bx}" y="${yh}" width="${w}" height="${T + H1 - yh}" fill="${C.an}">${tip}</rect>`;
-      if (x.tuv_starts) s += `<rect x="${bx}" y="${yd}" width="${w}" height="${yh - yd}" fill="${C.tuv}">${tip}</rect>`;
-      if (x.tank_min != null) s += `<rect x="${bx}" y="${yt(x.tank_max)}" width="${w}" height="${Math.max(2, yt(x.tank_min) - yt(x.tank_max))}" fill="${C.tank}"><title>${x.h}:00 – nádrž ${fmt(x.tank_min)}–${fmt(x.tank_max)} °C</title></rect>`;
-      if (x.h.endsWith(" 00") || x.h.endsWith(" 12")) s += `<text x="${xx}" y="${H - 8}">${x.h.slice(8, 10)}. ${x.h.slice(11)}:00</text>`;
+      const xx = L + bw * i, bx = xx + bw * 0.2, w = bw * 0.6, hr = Number(x.h.slice(11));
+      const yh = y1(x.an_starts), yd = y1(x.an_starts + x.tuv_starts), date = `${Number(x.h.slice(8, 10))}.${Number(x.h.slice(5, 7))}.`;
+      if (x.an_starts) s += `<rect class="m" data-s="an" x="${bx}" y="${yh}" width="${w}" height="${T + H1 - yh}" fill="${C.an}"/>`;
+      if (x.tuv_starts) s += `<rect class="m" data-s="tuv" x="${bx}" y="${yd}" width="${w}" height="${yh - yd}" fill="${C.tuv}"/>`;
+      if (x.tank_min != null) s += `<rect class="m" data-s="tank${i >= n - 24 ? " tank-24" : ""}${i === n - 1 ? " tank-now" : ""}" x="${bx}" y="${yt(x.tank_max)}" width="${w}" height="${Math.max(2, yt(x.tank_min) - yt(x.tank_max))}" fill="${C.tank}"/>`;
+      if (hr % every === 0) {
+        s += `<line x1="${xx}" x2="${xx}" y1="${bottom}" y2="${bottom + 6}" stroke="var(--secondary-text-color)"/>`;
+        if (xx < W - 18) s += `<text x="${xx}" y="${bottom + 21}" text-anchor="middle">${hr}:00</text>`;
+      }
+      if (hr === 0 && xx < W - 18) s += `<line x1="${xx}" x2="${xx}" y1="${T}" y2="${bottom}" stroke="var(--secondary-text-color)" stroke-dasharray="2 4"/><text x="${xx}" y="${bottom + 39}" text-anchor="middle" style="font-weight:500">${date}</text>`;
+      const tip = [`${date} ${hr}:00–${(hr + 1) % 24}:00`, `zahájeno ohřevů: AN ${x.an_starts}×, TUV ${x.tuv_starts}×`, `AN se nahřívá ${pct(x.an_frac)} času`,
+        `kompresor běží ${pct(x.comp_frac)}, čerpadlo ${pct(x.pump_duty)}`, ...(x.tank_min == null ? [] : [`nádrž ${fmt(x.tank_min)}–${fmt(x.tank_max, 1, "°C")}`])].join("\n");
+      hits += `<rect class="hit" data-tip="${esc(tip)}" x="${xx}" y="${T}" width="${bw}" height="${bottom - T}"/>`;
     });
-    return `<div class="card wide"><h2>Posledních 48 hodin</h2><svg viewBox="0 0 ${W} ${H}" width="100%">${s}</svg>
-      <div class="legend"><span>${dot(C.an)}ohřevy AN (topení) zahájené v dané hodině</span><span>${dot(C.tuv)}ohřevy TUV zahájené v dané hodině</span><span>${dot(C.tank)}teplota nádrže, nejnižší až nejvyšší (dolní část)</span></div></div>`;
+    return `<div class="card wide" id="hours"><h2>Posledních 48 hodin</h2><svg class="chart" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Ohřevy a teplota nádrže za posledních 48 hodin">${s}${hits}</svg>
+      <div class="legend">${leg("an", C.an, "ohřevy AN (topení)")}${leg("tuv", C.tuv, "ohřevy TUV")}${leg("tank", C.tank, "teplota nádrže, nejnižší až nejvyšší")}</div></div>`;
   }
 
   _levers(d) {
@@ -536,16 +748,27 @@ class TcOptimalizacePanel extends HTMLElement {
   _dhw(d) {
     const s = d.dhw_stats || {}, v = d.values || {};
     const items = (d.dhw_findings || []).map((f) => `<li>${esc(f)}</li>`).join("");
-    const mx = Math.max(1, ...(s.hours || [0]));
-    const bars = (s.hours || []).map((n, h) => `<div title="${h}:00 – ${n}×" style="flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center">
-      <div style="width:70%;height:${(n / mx) * 60}px;background:${C.tuv};border-radius:2px 2px 0 0"></div><div class="muted" style="font-size:10px">${h % 3 === 0 ? h : ""}</div></div>`).join("");
-    const ev = (d.dhw_events || []).map((e) => `<tr><td>${tm(e.t0)}</td><td>${fmt(e.dur, 0)} min</td><td>${fmt(e.temp0, 1)} → ${fmt(e.tmax, 1)} °C</td>
+    // každý sloupec má pod sebou hodinu a nad sebou počet; na úzké obrazovce ve dvou řadách po 12 hodinách
+    const hist = () => {
+      const W = this._chartW(), per = W / 24 >= 24 ? 24 : 12, bw = W / per, BH = 64, RH = BH + 42, mx = Math.max(1, ...s.hours);
+      const g = s.hours.map((n, h) => {
+        const x0 = (h % per) * bw, y0 = Math.floor(h / per) * RH + 18, bh = (n / mx) * BH;
+        return `<line x1="${x0}" x2="${x0 + bw}" y1="${y0 + BH}" y2="${y0 + BH}" stroke="var(--divider-color)"/>
+          <rect class="m" data-s="h-${h}" x="${x0 + bw * 0.15}" y="${y0 + BH - bh}" width="${bw * 0.7}" height="${bh}" fill="${C.tuv}"/>
+          ${n ? `<text x="${x0 + bw / 2}" y="${y0 + BH - bh - 4}" text-anchor="middle">${n}</text>` : ""}
+          <text x="${x0 + bw / 2}" y="${y0 + BH + 16}" text-anchor="middle">${h}</text>
+          <rect class="hit" data-hl="h-${h}" data-tip="${h}:00–${(h + 1) % 24}:00\nzahájeno ohřevů TUV: ${n}×" x="${x0}" y="${y0 - 14}" width="${bw}" height="${BH + 34}"/>`;
+      }).join("");
+      const H = RH * (24 / per);
+      return `<svg class="chart" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="margin:4px 0 10px" role="img" aria-label="Ohřevy TUV podle hodiny">${g}</svg>`;
+    };
+    const ev = (d.dhw_events || []).map((e) => `<tr data-hl="h-${new Date(e.t0).getHours()}" data-s="h-${new Date(e.t0).getHours()}"><td>${tm(e.t0)}</td><td>${fmt(e.dur, 0)} min</td><td>${fmt(e.temp0, 1)} → ${fmt(e.tmax, 1)} °C</td>
       <td>${fmt(e.out, 1)} °C</td><td>${fmt(e.e, 2)} kWh</td><td>${e.restarts || ""}${e.biv_s > 60 ? " elektrokotel" : ""}</td></tr>`).join("");
-    return `<div class="card wide"><h2>${dot(C.tuv)}Ohřev TUV – statistiky a co by pomohlo</h2>
+    return `<div class="card wide" id="dhw"><h2>${dot(C.tuv)}Ohřev TUV – statistiky a co by pomohlo</h2>
       <div class="muted" style="margin-bottom:6px">Požadovaná teplota TUV ${fmt(v.dhw_set, 0)} °C – integrace ji nemění. Teď ${fmt(v.dhw_temp, 1)} °C.</div>
       <ul style="margin:0 0 8px 18px;padding:0">${items}</ul>
-      ${s.hours ? `<div class="muted">Ohřevy podle hodiny (posledních 14 dní)</div><div style="display:flex;height:76px;gap:1px;margin:4px 0 10px">${bars}</div>` : ""}
-      ${ev ? `<table><tr><th>Začátek</th><th>Délka</th><th>TUV</th><th>Venku</th><th>Odhad</th><th>Přerušení</th></tr>${ev}</table>` : ""}</div>`;
+      ${s.hours ? `<div class="muted">Počet ohřevů podle hodiny, kdy začaly (posledních 14 dní). Kliknutím na sloupec se označí ohřevy v tabulce a naopak.</div>${hist()}` : ""}
+      ${ev ? `<div class="scroll"><table><tr><th>Začátek</th><th>Délka</th><th>TUV</th><th>Venku</th><th>Odhad</th><th>Přerušení</th></tr>${ev}</table></div>` : ""}</div>`;
   }
 
   _summer(d) {
@@ -588,11 +811,13 @@ class TcOptimalizacePanel extends HTMLElement {
   }
 
   _log(d) {
+    const shown = new Set(this._shownDays(d).map((x) => x.date));
     const items = (d.log || []).map((e) => {
       const [n, c] = KIND[e.kind] || KIND.info;
-      return `<div><span class="tag" style="background:${c}">${n}</span><span class="muted">${tm(e.t)}</span> ${esc(e.msg)}</div>`;
+      const day = dayKey(e.t), go = shown.size >= 2 && shown.has(day);
+      return `<div ${go ? `data-hl="d-${day}" data-in="days" role="button" tabindex="0"` : ""}><span class="tag" style="background:${c}">${n}</span><span class="muted">${tm(e.t)}</span> ${esc(e.msg)}${go ? ' <span class="go">v grafu ›</span>' : ""}</div>`;
     }).join("");
-    return `<div class="card wide"><h2>Záznam změn a rozhodnutí</h2><div class="log">${items || '<div class="muted">Zatím nic.</div>'}</div></div>`;
+    return `<div class="card wide" id="log"><h2>Záznam změn a rozhodnutí</h2><div class="log">${items || '<div class="muted">Zatím nic.</div>'}</div></div>`;
   }
 
   _about(d) {
@@ -601,4 +826,20 @@ class TcOptimalizacePanel extends HTMLElement {
   }
 }
 
+// stejný obsah jako karta do libovolného dashboardu (horní lištu a menu má dashboard svoje)
+class TcOptimalizaceCard extends TcOptimalizacePanel {
+  get _card() { return true; }
+  setConfig(config) { this._config = config; }
+  getCardSize() { return 50; }
+  getGridOptions() { return { columns: "full", min_columns: 6 }; }
+  static getStubConfig() { return {}; }
+}
+
 if (!customElements.get("tc-optimalizace-panel")) customElements.define("tc-optimalizace-panel", TcOptimalizacePanel);
+if (!customElements.get("tc-optimalizace-card")) {
+  customElements.define("tc-optimalizace-card", TcOptimalizaceCard);
+  window.customCards = window.customCards || [];
+  window.customCards.push({ type: "tc-optimalizace-card", name: "TČ Optimalizace", preview: false,
+    description: "Celý panel optimalizace tepelného čerpadla. Nejlépe v záložce typu Panel (jedna karta).",
+    documentationURL: "https://github.com/k4b-labs/tc_optimalizace" });
+}

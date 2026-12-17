@@ -120,7 +120,7 @@ def default_state() -> dict[str, Any]:
         "dhwc": {"arm": None, "prev": None, "hold": None, "owned": False, "resume": None, "fails": 0, "n": 0},
         "cap_min_out": None, "cap_block_date": None, "cap_slow": [], "trips": [], "kept": [], "failed": [], "curve_t": None,
         "exp": None, "curve": {}, "pending": None, "safe_until": None, "below_since": None,
-        "writes": {"date": "", "n": 0, "limited": False}, "log": [], "seq": 0,
+        "writes": {"date": "", "n": 0, "limited": False}, "writelog": [], "log": [], "seq": 0,
         # jak se noční režim TČ spouští: "window" = stačí, aby čas byl v okně od–do;
         # "edge" = spustí se až v okamžiku času OD; "broken" = nepodařilo se ho spustit
         "night": {"stage": "window", "method": None, "slot": None, "applied": None, "want": None,
@@ -168,6 +168,9 @@ class Optimizer:
         for k in ("cfit", "pump", "dhw", "summer", "dyn", "resp", "dhwc", "round"):
             for kk, v in default_state()[k].items():
                 st[k].setdefault(kk, v)
+        for w in st["writelog"]:                        # rozdělané při ukončení HA: výsledek už nezjistíme
+            if w["ok"] is None:
+                w["ok"] = "unknown"
         self.st = st
 
     # ------------------------------------------------------------ pomocné
@@ -398,7 +401,12 @@ class Optimizer:
                 b["state"] = "found"
         return True
 
-    def note_write(self, now: datetime) -> None:
+    def note_write(self, now: datetime, info: dict | None = None) -> dict | None:
+        """Započítá zápis do PLC. info = co se zapisuje (pro přehled v panelu); vrátí záznam, do kterého se doplní výsledek."""
+        rec = None
+        if info:
+            rec = {"t": now.isoformat(), "ok": None, "err": "", **info}
+            self.st["writelog"] = (self.st["writelog"] + [rec])[-300:]
         w = self.st["writes"]
         d = self.ldate(now)
         if w["date"] != d:
@@ -407,6 +415,47 @@ class Optimizer:
         if w["n"] >= self.c(CONF_MAX_WRITES) and not w["limited"]:
             w["limited"] = True
             self.log(now, f"Dosažen denní limit zápisů do PLC ({w['n']}): do půlnoci bez přepínání hystereze", "safety")
+        return rec
+
+    def writes_today(self, now: datetime) -> dict:
+        """Počet zápisů za dnešek (uložený počet se nuluje až dalším zápisem, po půlnoci by platil včerejší)."""
+        w = self.st["writes"]
+        return dict(w) if w["date"] == self.ldate(now) else {"date": self.ldate(now), "n": 0, "limited": False}
+
+    def why(self, key: str, want: Any, now: datetime) -> str:
+        """Proč integrace hodnotu zapisuje (pro přehled zápisů)."""
+        if not self.st["enabled"]:
+            return "Optimalizace vypnutá: vrací se dočasný zásah"
+        if self.st["restore"]:
+            return "Návrat původního nastavení"
+        if not self.control():
+            return "Režim Jen měřit: vrací se dočasný zásah"
+        e = self.st["exp"]
+        test = "Zkouška: " if e and e["lever"] == {"korekce": "hyst", "heat": "pump", "dhw_on": "dhw"}.get(key, "cap") else ""
+        if key == "heat":
+            if self.st["resp"]["status"] == "running":
+                return "Měření odezvy domu: podlaha " + ("se znovu ohřívá" if want else "stojí")
+            return test + ("konec pauzy čerpadla podlahy" if want else "pauza čerpadla podlahy (dům má požadovanou teplotu)")
+        if key == "dhw_on":
+            return test + ("konec odkladu ohřevu TUV" if want else "odložený další ohřev TUV")
+        if key == "night":
+            if not want and self.safe(now):
+                return "Pojistka: bez omezení výkonu"
+            return test + ("omezení výkonu zapnuto" if want else "omezení výkonu vypnuto")
+        if key in ("night_from", "night_to"):
+            return test + "časy, které spouští a ukončují omezení výkonu"
+        if key == "korekce":
+            if self.safe(now):
+                return "Pojistka: teplejší voda, bez širší hystereze"
+            h = self._hyst_wanted(now)
+            if h:
+                return f"{test or 'Širší '}hystereze nádrže ±{h} °C (přepíná se, když TČ začne nebo přestane topit)"
+            return "Teplota vody pro současné pásmo venkovní teploty"
+        if key in ("w_hi", "w_lo", "o_lo", "o_hi"):
+            return "Úprava ekvitermní křivky podle naučených pásem"
+        if key == "summer_temp":
+            return "Hranice letního režimu podle naměřených dat"
+        return ""
 
     def write_limited(self, now: datetime) -> bool:
         w = self.st["writes"]

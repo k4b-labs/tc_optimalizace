@@ -57,6 +57,8 @@ async def main() -> None:
         async def async_register_static_paths(self, configs):
             calls.append(("static", [c.url_path for c in configs]))
     hass.http = FakeHttp()
+    from homeassistant.components.frontend import DATA_EXTRA_MODULE_URL
+    cards = hass.data[DATA_EXTRA_MODULE_URL] = set()         # skripty, které frontend načte na každé stránce
     await async_setup_component(hass, "persistent_notification", {})
     hass.set_state(core.CoreState.running)
 
@@ -113,6 +115,7 @@ async def main() -> None:
     await hass.async_block_till_done(wait_background_tasks=True)
     entry = hass.config_entries.async_entries(DOMAIN)[0]
     assert entry.state is config_entries.ConfigEntryState.LOADED, entry.state
+    assert len(cards) == 1 and "tc-optimalizace-panel.js" in next(iter(cards)), cards      # karta pro dashboardy
     ents = sorted(s.entity_id for s in hass.states.async_all() if "optimalizace" in s.entity_id)
     print("entity:", len(ents))
     for e in ents:
@@ -193,6 +196,10 @@ async def main() -> None:
         await hass.async_block_till_done(wait_background_tasks=True)
     assert float(hass.states.get("number.tc_ekv_voda_horni").state) == 39.0 and hass.states.get("select.tc_nocni_rezim_od").state == "22:00"
     assert rt.opt.st["job"] is None, rt.opt.st["job"]
+    wl = {w["eid"]: w for w in rt.opt.st["writelog"]}       # přehled zápisů: co, z čeho na co, proč a jak dopadly
+    w = wl["number.tc_ekv_voda_horni"]
+    assert (w["from"], w["to"], w["ok"]) == (35.0, 39.0, True) and "Moje" in w["why"], w
+    assert rt.panel_data()["writes"]["n"] == len(rt.opt.st["writelog"]), rt.opt.st["writes"]
     print("zálohy:", [b["name"] for b in rt.opt.st["backups"]])
     calls.clear()
     rt.last_write.clear()
@@ -236,6 +243,9 @@ async def main() -> None:
     assert not any(c[1] == "number.tc_tuv_pozadovana_teplota" for c in calls if len(c) > 1), "TUV se nesmí měnit"
     assert ("switch", "switch.tc_topeni", False) in calls, calls          # pauza čerpadla
     assert rt.opt.st["pump"]["owned"]
+    assert all(w["why"] and w["ok"] is True for w in rt.opt.st["writelog"]), rt.opt.st["writelog"]
+    for w in rt.opt.st["writelog"]:
+        print("  ", w["name"], w["from"], "→", w["to"], "|", w["why"])
     hass.states.async_set("binary_sensor.tc_nocni_rezim_aktivni", "on")
 
     # --- obnovit původní nastavení
@@ -265,6 +275,7 @@ async def main() -> None:
     print("po odebrání korekce =", hass.states.get("number.tc_ekv_korekce").state,
           "· entit integrace:", sum(1 for s in hass.states.async_all() if "optimalizace" in s.entity_id))
     assert float(hass.states.get("number.tc_ekv_korekce").state) == 0.0
+    assert not cards, cards
     assert hass.states.get("switch.tc_topeni").state == "on", "po odebrání musí být Topení zapnuté"
     assert not os.path.exists(os.path.join(cfg, ".storage", f"{DOMAIN}.{entry.entry_id}"))
     await hass.async_stop(force=True)

@@ -381,8 +381,26 @@ def test_score() -> None:
     print("[10] Skóre, půjčené teplo, návrat úpravy, starší stav  OK")
 
 
+def test_writes() -> None:
+    """Přehled zápisů: počet platí jen pro dnešek, rozdělaný zápis po restartu nemá výsledek."""
+    opt = Optimizer({"mode": "auto"}, TZ)
+    rec = opt.note_write(START, {"eid": "number.x", "name": "X", "unit": "", "from": 1.0, "to": 2.0, "why": "test"})
+    rec["ok"] = True
+    opt.note_write(START, {"eid": "number.y", "name": "Y", "unit": "", "from": 1.0, "to": 2.0, "why": "test"})
+    assert opt.writes_today(START)["n"] == 2 and opt.writes_today(START + timedelta(days=1))["n"] == 0
+    new = Optimizer({"mode": "auto"}, TZ)
+    new.load(json.loads(json.dumps(opt.to_dict())))
+    assert [w["ok"] for w in new.st["writelog"]] == [True, "unknown"]
+    old = opt.to_dict()
+    del old["st"]["writelog"]                        # data z verze 0.5.0
+    new.load(json.loads(json.dumps(old)))
+    assert new.st["writelog"] == [] and new.writes_today(START)["n"] == 2
+    print("[11] Přehled zápisů do PLC  OK")
+
+
 def main() -> None:
     ok = True
+    test_writes()
     test_an()
     test_score()
     test_dhw_clock()

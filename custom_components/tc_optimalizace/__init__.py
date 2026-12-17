@@ -22,7 +22,8 @@ from .support import async_setup_support
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = ["sensor", "select", "button", "switch"]
-VERSION = "0.5.0"
+VERSION = "0.6.0"
+MODULE_URL = f"{STATIC_URL}/tc-optimalizace-panel.js?v={VERSION}"
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
@@ -98,7 +99,7 @@ async def _register_panel(hass: HomeAssistant) -> None:
         webcomponent_name=PANEL_COMPONENT,
         sidebar_title=NAME,
         sidebar_icon="mdi:heat-pump-outline",
-        module_url=f"{STATIC_URL}/tc-optimalizace-panel.js?v={VERSION}",
+        module_url=MODULE_URL,
         embed_iframe=False,
         require_admin=False,
     )
@@ -114,6 +115,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await _register_panel(hass)
     except Exception:                       # panel je jen přehled, integrace funguje i bez něj
         _LOGGER.exception("TČ Optimalizace: panel se nepodařilo zaregistrovat")
+    try:
+        from homeassistant.components.frontend import add_extra_js_url
+        add_extra_js_url(hass, MODULE_URL)  # karta tc-optimalizace-card do libovolného dashboardu, bez ručního přidání zdroje
+    except Exception:
+        _LOGGER.exception("TČ Optimalizace: kartu pro dashboardy se nepodařilo zaregistrovat")
     entry.async_on_unload(entry.add_update_listener(_options_updated))
     return True
 
@@ -126,8 +132,12 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     rt: Runtime = entry.runtime_data
     await rt.async_stop()
-    from homeassistant.components.frontend import async_remove_panel
+    from homeassistant.components.frontend import async_remove_panel, remove_extra_js_url
     async_remove_panel(hass, PANEL_URL)
+    try:
+        remove_extra_js_url(hass, MODULE_URL)
+    except Exception:                       # karta se nezaregistrovala
+        _LOGGER.debug("TČ Optimalizace: karta nebyla zaregistrovaná")
     return ok
 
 

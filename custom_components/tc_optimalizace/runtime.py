@@ -141,10 +141,13 @@ class Runtime:
         for st, key, hold in ((self.opt.st["pump"], "heat", "pause"), (self.opt.st["dhwc"], "dhw_on", "hold")):
             if not st["owned"] or key not in self.ents:
                 continue
+            rec = self._note(dt_util.utcnow(), self.ents[key], True, "Integrace se zastavuje: vrací se dočasný zásah")
             try:
                 await asyncio.wait_for(self._call(self.ents[key], True), WRITE_TIMEOUT)
                 st.update({"owned": False, hold: None})
+                rec["ok"] = True
             except Exception as err:
+                rec.update(ok=False, err=(str(err) or type(err).__name__)[:200])
                 _LOGGER.warning("TČ Optimalizace: zapnutí %s při zastavení selhalo: %s", self.ents[key], err)
 
     def _data(self) -> dict:
@@ -213,8 +216,8 @@ class Runtime:
                     continue
             self.inflight.add(key)
             self.last_write[key] = now
-            self.opt.note_write(now)
-            self.hass.async_create_background_task(self._write(key, want), f"{DOMAIN}_write_{key}")
+            rec = self._note(now, self.ents[key], want, self.opt.why(key, want, now))
+            self.hass.async_create_background_task(self._write(key, want, rec=rec), f"{DOMAIN}_write_{key}")
         if pending == 0 and self.opt.st["restore"]:
             self.opt.restored()
             self.opt.log(now, "Původní nastavení TČ obnoveno")
@@ -237,20 +240,31 @@ class Runtime:
             job["tries"][eid] = job["tries"].get(eid, 0) + 1
             self.inflight.add(eid)
             self.last_write[eid] = now
-            self.opt.note_write(now)
-            self.hass.async_create_background_task(self._write(eid, want, eid), f"{DOMAIN}_restore_{eid}")
+            rec = self._note(now, eid, want, f"Obnovení ze zálohy „{job['name']}“")
+            self.hass.async_create_background_task(self._write(eid, want, eid, rec), f"{DOMAIN}_restore_{eid}")
         if not left:
             self.opt.st["job"] = None
             self.opt.log(now, f"Nastavení ze zálohy „{job['name']}“ obnoveno"
                          + (f"; nepodařilo se: {', '.join(failed)}" if failed else ""), "safety" if failed else "approved")
 
-    async def _write(self, key: str, value: Any, eid: str | None = None) -> None:
+    def _note(self, now: datetime, eid: str, value: Any, why: str) -> dict:
+        """Zápis do přehledu: co, z jaké hodnoty na jakou a proč."""
+        st = self.hass.states.get(eid)
+        return self.opt.note_write(now, {
+            "eid": eid, "name": st.name if st else eid, "unit": (st.attributes.get("unit_of_measurement") if st else "") or "",
+            "from": parse_state(st), "to": value, "why": why[:1].upper() + why[1:]})
+
+    async def _write(self, key: str, value: Any, eid: str | None = None, rec: dict | None = None) -> None:
         eid = eid or self.ents[key]
         try:
             async with self.write_lock:
                 await asyncio.wait_for(self._call(eid, value), WRITE_TIMEOUT)
+            if rec:
+                rec["ok"] = True
         except Exception as err:                             # zapíše se znovu při dalším kroku
             _LOGGER.warning("TČ Optimalizace: zápis %s = %s selhal: %s", eid, value, err)
+            if rec:
+                rec.update(ok=False, err=(str(err) or type(err).__name__)[:200])
         finally:
             self.inflight.discard(key)
 
@@ -428,7 +442,7 @@ class Runtime:
             "now": now.isoformat(), "mode": self.opt.mode, "modes": MODE_NAMES, "status": self.opt.status_text,
             "phase": st["phase"], "pending": st["pending"], "levers": levers, "curve": st["curve"],
             "cap_min_out": self.opt.cap_min_out(), "safe_until": st["safe_until"], "exp": st["exp"],
-            "exp_arm": self.opt.exp_arm(now), "originals": st["originals"], "writes": st["writes"],
+            "exp_arm": self.opt.exp_arm(now), "originals": st["originals"], "writes": self.opt.writes_today(now), "writelog": st["writelog"][-150:][::-1],
             "baseline": base, "baseline_start": st["baseline_start"], "baseline_end": st["baseline_end"],
             "recent": recent, "today": self.snap.get("today"),
             "h24": self.snap.get("h24"), "days": days, "hours": hours, "log": st["log"][-80:][::-1],

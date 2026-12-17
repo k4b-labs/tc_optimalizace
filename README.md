@@ -116,7 +116,14 @@ Then Settings → Devices & services → Add integration → **TČ Optimalizace*
 `tc_` are prefilled.
 
 A **TČ Optimalizace** panel appears in the sidebar with an overview, a comparison of changes,
-charts, backups and a change log.
+charts, backups and a change log. Click a legend item, a value or a table row to highlight it in the chart;
+tap or hover over the chart to see the numbers. **PLC writes today** expands into a list of what was written, from which value to which, why, and whether it succeeded.
+
+### In your own dashboard
+
+The same content is available as the card `custom:tc-optimalizace-card`, with no need to add a resource. For a tab next to your existing ones:
+edit the dashboard → **+** (new view) → view type **Panel (single card)** → **Add card** → search for **TČ Optimalizace**.
+The view can then be edited or moved to another dashboard like any other. If the card is not in the list right after an update, reload the page or restart the app.
 
 ## Removal
 
@@ -270,7 +277,14 @@ Pak Nastavení → Zařízení a služby → Přidat integraci → **TČ Optimal
 `tc_` se předvyplní.
 
 V postranním menu přibude panel **TČ Optimalizace** s přehledem, porovnáním změn,
-grafy, zálohami a záznamem změn.
+grafy, zálohami a záznamem změn. Kliknutí na popisek, hodnotu nebo řádek tabulky ji zvýrazní v grafu,
+klepnutí na graf nebo najetí myší ukáže čísla. **Zápisů do PLC dnes** se rozbalí na seznam: co se zapsalo, z jaké hodnoty na jakou, proč a jestli se to povedlo.
+
+### Ve vlastním dashboardu
+
+Stejný obsah je i jako karta `custom:tc-optimalizace-card`, zdroj se přidávat nemusí. Záložka vedle těch, které už máte:
+úpravy dashboardu → **+** (nová záložka) → typ zobrazení **Panel (jedna karta)** → **Přidat kartu** → vyhledat **TČ Optimalizace**.
+Záložku pak jde upravovat i přesunout do jiného panelu jako každou jinou. Když karta hned po aktualizaci v seznamu není, obnovte stránku nebo restartujte aplikaci.
 
 ## Odebrání
 
