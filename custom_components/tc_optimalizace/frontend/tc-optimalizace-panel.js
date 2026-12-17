@@ -556,6 +556,10 @@ class TcOptimalizacePanel extends HTMLElement {
       .top{display:flex;gap:16px;align-items:center;flex-wrap:wrap}
       .bar{height:8px;border-radius:4px;background:var(--secondary-background-color);overflow:hidden;margin:8px 0}
       .bar div{height:100%;background:var(--primary-text-color);opacity:.55}
+      .plab{display:flex;justify-content:space-between;gap:12px;margin-top:8px;font-size:15px} .plab b{font-weight:500} .plab span{color:var(--secondary-text-color)}
+      .days{display:flex;gap:3px;margin:6px 0 10px} .days div{flex:1;min-width:0;text-align:center;font-size:11px;color:var(--secondary-text-color)}
+      .days i{display:block;height:12px;border-radius:3px;margin-bottom:3px;background:var(--secondary-background-color);border:1px solid var(--divider-color);box-sizing:border-box}
+      .days .done i{background:var(--success-color,#43a047);border-color:transparent} .days .done{color:var(--primary-text-color)} .days .now i{border-color:transparent;background:radial-gradient(circle at center,#fff 2.5px,transparent 3px) var(--success-color,#43a047)}
       .link{background:none;border:none;padding:0;color:inherit;text-decoration:underline;text-underline-offset:3px;text-align:left}
       #bname{font:inherit;padding:8px 12px;border-radius:8px;border:1px solid var(--divider-color);background:var(--card-background-color);color:var(--primary-text-color);min-width:220px}
       .ask{position:fixed;inset:0;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;z-index:10;padding:16px}
@@ -683,7 +687,7 @@ class TcOptimalizacePanel extends HTMLElement {
           <span style="text-align:left">${on ? "Optimalizace je zapnutá" : "Optimalizace je vypnutá"}<br><small>${on ? "kliknutím vypnout" : "kliknutím zapnout"}</small></span></button>
         <div style="flex:1;min-width:240px"><div class="muted">Co právě dělá</div><div class="status">${esc(d.status)}</div></div></div>
       ${d.job ? `<div class="chip" style="margin-top:8px">Obnovuje se záloha „${esc(d.job.name)}“, zbývá zapsat ${left} hodnot</div>` : ""}
-      ${pr.frac != null ? `<div class="bar"><div style="width:${(pr.frac * 100).toFixed(0)}%"></div></div>` : ""}
+      ${this._progress(pr)}
       <ul class="f" style="margin-top:8px">${pr.lines.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>
       ${pend}
       <div class="modes" ${on ? "" : 'style="opacity:.5"'}>${modes}</div>
@@ -705,6 +709,16 @@ class TcOptimalizacePanel extends HTMLElement {
         <li>Po změně, která pomohla, se zkusí další stupeň. Když se v kole něco zlepšilo, začne další kolo, protože se úpravy navzájem ovlivňují. Kolo bez zlepšení znamená nejlepší nalezené nastavení.</li>
         <li>Když dům s přijatou změnou dvakrát za týden nedrží teplotu, změna se sama vrátí a znovu se zkusí až při dalším prověření.</li>
         <li>Teplota vody se snižuje po 1 °C zvlášť pro každé pásmo venkovní teploty, dokud dům drží teplotu. Z toho se nastaví všechny čtyři body ekvitermní křivky.</li></ul>` : ""}</div></div>`;
+  }
+
+  // průběh měření: u výchozího stavu jeden dílek = jeden den, jinak souvislý pruh s procenty
+  _progress(pr) {
+    if (pr.frac == null) return "";
+    if (!pr.days) return `<div class="plab"><b>Hotovo ${pct(pr.frac)}</b></div><div class="bar"><div style="width:${(pr.frac * 100).toFixed(0)}%"></div></div>`;
+    const [n, all] = pr.days, left = all - n, word = (x) => (x === 1 ? "den" : x > 1 && x < 5 ? "dny" : "dní");
+    const seg = Array.from({ length: all }, (_, i) => `<div class="${i < n ? "done" : i === n ? "now" : ""}"><i></i><span>${i + 1}</span></div>`).join("");
+    return `<div class="plab"><b>Změřeno ${n} z ${all} dní</b><span>${left ? `zbývá ${left} ${word(left)}` : "hotovo"}</span></div>
+      <div class="days" role="img" aria-label="Změřeno ${n} z ${all} dní">${seg}</div>`;
   }
 
   // zápisy do PLC: co, z čeho na co, proč a jak dopadly

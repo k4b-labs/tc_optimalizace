@@ -1572,6 +1572,7 @@ class Optimizer:
         if ph == "baseline":
             n, days = self._baseline_days(now, tr), self.c(CONF_BASELINE_DAYS)
             out["frac"] = min(1.0, n / days)
+            out["days"] = [min(n, int(days)), int(days)]
             add(f"Měří, jak TČ běží bez zásahů: {n} z {days:.0f} celých dní. S tímto stavem se pak porovnává každá změna.")
             add("Potom navrhne změřit odezvu domu a začne zkoušet úpravy jednu po druhé.")
         elif e:
