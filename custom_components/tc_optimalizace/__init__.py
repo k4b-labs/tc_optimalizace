@@ -22,7 +22,7 @@ from .support import async_setup_support
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = ["sensor", "select", "button", "switch"]
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 MODULE_URL = f"{STATIC_URL}/tc-optimalizace-panel.js?v={VERSION}"
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
