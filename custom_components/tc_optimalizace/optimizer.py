@@ -401,7 +401,14 @@ class Optimizer:
 
     def _dyn_all(self) -> list[dict]:
         d = self.st["dyn"]
-        return d["events"] + ([d["cur"]] if d["cur"] else [])
+        return d["events"] + [e for e in (d["cur"], d.get("nxt")) if e]
+
+    def dyn_rows(self, now: datetime) -> list[dict]:
+        """Měření odezvy pro panel, nejnovější první, i to, které ještě běží."""
+        d = self.st["dyn"]
+        live = [{**e, "live": True} for e in (d["cur"], d.get("nxt"))
+                if e and (e["on"] or now - datetime.fromisoformat(e["t0"]) >= timedelta(minutes=dyn_obs.MIN_OFF))]
+        return [{**e, "resp": self._resp_event(e)} for e in (d["events"][-8:] + live)[::-1][:8]]
 
     def _resp_event(self, e: dict) -> bool:
         """Je to událost z posledního řízeného měření odezvy?"""
@@ -480,7 +487,8 @@ class Optimizer:
         if r["status"] == "running" and r["stage"] in ("off", "on") and end >= datetime.fromisoformat(r["t0"]):
             r.update(bad=True, why=f"Minulé měření přerušilo větrání {when}{f' – {note}' if note else ''}. ")
             msg += "; měření odezvy domu se přeruší a navrhne se znovu"
-        elif repeat and self._resp_repeat():
+        elif (repeat or (r["status"] == "done" and r["t0"] and r["on"] and start <= datetime.fromisoformat(r["end"] or r["on"])
+                         and end >= datetime.fromisoformat(r["t0"]))) and self._resp_repeat():
             r["why"] = f"Minulé měření ovlivnilo větrání {when}{f' – {note}' if note else ''}. "
             msg += "; měření odezvy domu se vyřadilo a navrhne se znovu"
         self.log(now, msg, "experiment")
@@ -500,7 +508,7 @@ class Optimizer:
 
     def dyn_mark(self, t0: str, bad: bool, now: datetime) -> None:
         """Ruční vyřazení nebo vrácení jednoho měření odezvy."""
-        for e in self.st["dyn"]["events"]:
+        for e in self._dyn_all():
             if e["t0"] != t0 or bool(e.get("bad")) == bad:
                 continue
             e["bad"] = "user" if bad else None

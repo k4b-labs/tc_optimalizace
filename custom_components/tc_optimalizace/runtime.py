@@ -556,7 +556,7 @@ class Runtime:
             "steps": st["steps"][::-1], "step_now": self.opt.exp_metrics(now, tr),
             "base_m": st["baseline_m"] or (score.metrics(base) if base and base["hours"] >= 6 else None),
             "recent_m": score.metrics(recent),
-            "dyn": dyn_obs.stats(st["dyn"]), "dyn_findings": dyn_obs.findings(st["dyn"]), "dyn_events": [{**e, "resp": self.opt._resp_event(e)} for e in st["dyn"]["events"][-8:][::-1]],
+            "dyn": dyn_obs.stats(st["dyn"]), "dyn_findings": dyn_obs.findings(st["dyn"]), "dyn_events": self.opt.dyn_rows(now),
             "resp": st["resp"], "vents": [{"t": v, "note": st["vnote"].get(v)} for v in st["vents"][-5:][::-1]],
             "by_out": tr.by_out(now), "circ_stats": dhw_obs.circ_stats(st["dhw"]),
             "night": {k: v for k, v in self.opt._night().items() if k != "obs"},

@@ -19,7 +19,7 @@ MAX_EVENTS = 60
 
 
 def new_state() -> dict:
-    return {"pump": None, "pump_t": None, "off_t": None, "cur": None, "events": [], "an": None, "lag": [],
+    return {"pump": None, "pump_t": None, "off_t": None, "cur": None, "nxt": None, "events": [], "an": None, "lag": [],
             "clock": [], "clock_h": None, "outchk": []}
 
 
@@ -43,6 +43,21 @@ def _finish(d: dict) -> None:
         d["events"] = (d["events"] + [{k: v for k, v in c.items() if not k.startswith("_")}])[-MAX_EVENTS:]
 
 
+def _stop(now: datetime, vals: dict, h: float) -> dict:
+    return {"t0": now.isoformat(), "out": vals.get("out"), "h0": h, "d1": None, "d2": None,
+            "on": None, "h_on": None, "low": h, "low_t": None, "r1": None, "back": None}
+
+
+def _cooling(c: dict, h: float, now: datetime) -> None:
+    """Podlaha stojí: nejnižší teplota a za jak dlouho dům klesl."""
+    c["low"] = min(c["low"], h)
+    for k, drop in (("d1", 0.1), ("d2", 0.2)):
+        if c[k] is None:
+            t = _held(c, k, h <= c["h0"] - drop + 1e-6, now)
+            if t:
+                c[k] = round(_min(datetime.fromisoformat(t), c["t0"]))
+
+
 def observe(d: dict, now: datetime, tz, vals: dict, an_on: bool | None, out_avg: float | None) -> None:
     for k, v in new_state().items():
         d.setdefault(k, v)
@@ -52,15 +67,15 @@ def observe(d: dict, now: datetime, tz, vals: dict, an_on: bool | None, out_avg:
         if prev and not pump:
             d["off_t"] = now.isoformat()
             if not c:
-                c = d["cur"] = {"t0": now.isoformat(), "out": vals.get("out"), "h0": h, "d1": None, "d2": None,
-                                "on": None, "h_on": None, "low": h, "low_t": None, "r1": None, "back": None}
+                c = d["cur"] = _stop(now, vals, h)
+            elif c["on"]:                               # dům se ještě ohřívá z minula: nové stání se sleduje souběžně
+                d["nxt"] = _stop(now, vals, h)
+        if pump:
+            d["nxt"] = None                             # krátké stání, pokračuje se v původní řadě
+        elif d["nxt"]:
+            _cooling(d["nxt"], h, now)
         if c and not c["on"]:
-            c["low"] = min(c["low"], h)
-            for k, drop in (("d1", 0.1), ("d2", 0.2)):
-                if c[k] is None:
-                    t = _held(c, k, h <= c["h0"] - drop + 1e-6, now)
-                    if t:
-                        c[k] = round(_min(datetime.fromisoformat(t), c["t0"]))
+            _cooling(c, h, now)
             if pump:
                 for k in ("d1", "d2"):                  # regulace zapne podlahu hned po poklesu, tím je pokles potvrzený
                     if c[k] is None and c.get("_" + k) and _min(now, c["t0"]) >= MIN_OFF:
@@ -82,7 +97,9 @@ def observe(d: dict, now: datetime, tz, vals: dict, an_on: bool | None, out_avg:
             if c["back"] is not None or _min(now, c["on"]) > RISE_MAX:
                 _finish(d)
             elif not pump and d["off_t"] and _min(now, d["off_t"]) > MIN_OFF:
-                _finish(d)                              # zase dlouho stojí: tahle řada končí
+                _finish(d)                              # zase dlouho stojí: tahle řada končí a začíná nová
+            if d["cur"] is None:
+                d["cur"], d["nxt"] = d["nxt"], None
     if pump is not None:
         if pump and prev is False:
             d["pump_t"] = now.isoformat() if an_on is False else None

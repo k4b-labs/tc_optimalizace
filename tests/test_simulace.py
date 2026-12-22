@@ -398,6 +398,36 @@ def test_writes() -> None:
     print("[11] Přehled zápisů do PLC  OK")
 
 
+def test_dyn_overlap() -> None:
+    """Podlaha se zastaví dřív, než se dům vrátí na teplotu z minula: nové stání se nesmí ztratit."""
+    from tco import dyn
+    opt = Optimizer({"mode": "auto"}, TZ)
+    d = opt.st["dyn"]
+
+    def house(m: int) -> float:
+        return 22.7 - 0.1 * (m > 450) if m < 828 else 22.6 - 0.1 * (m > 1000) - 0.1 * (m > 1060) + 0.1 * (m > 1300)
+    # stojí 1–468, topí, krátce stojí 600–620, topí, měření 828–1128, zase topí
+    for m in range(1400):
+        t = START + timedelta(minutes=m)
+        dyn.observe(d, t, TZ, {"pump": m < 1 or 468 <= m < 600 or 620 <= m < 828 or m >= 1128, "house": round(house(m), 1), "out": 2.0}, False, None)
+        if m == 1000:
+            assert opt.dyn_rows(t)[0]["live"] and opt.dyn_rows(t)[0]["on"] is None
+    c = d["cur"]
+    assert len(d["events"]) == 1 and c and c["t0"] == (START + timedelta(minutes=828)).isoformat(), (d["events"], c)
+    assert (c["d1"], c["d2"]) == (173, 233) and c["r1"] == 173 and d["nxt"] is None, c
+    opt.st["resp"].update(status="done", t0=c["t0"], on=c["on"])
+    rows = opt.dyn_rows(START + timedelta(minutes=1400))
+    assert [r["resp"] for r in rows] == [True, False] and rows[0]["live"], rows
+    opt.dyn_mark(c["t0"], True, START + timedelta(minutes=1400))      # vyřadit jde i nedokončené
+    assert c["bad"] == "user" and opt.st["resp"]["again"] == "ask"
+    # hotové měření, které v tabulce chybí (zápis ze starší verze), se podle času větrání zopakuje taky
+    d.update(cur=None, events=[])
+    opt.st["resp"].update(status="done", again=None)
+    opt.vent(START + timedelta(minutes=1400), 7)
+    assert opt.st["resp"]["again"] == "ask" and "ovlivnilo větrání" in opt.st["resp"]["why"], opt.st["resp"]
+    print("[odezva] navazující stání podlahy se zapíše  OK")
+
+
 def test_vent() -> None:
     _vent(False)
 
@@ -546,6 +576,7 @@ def test_report() -> None:
 def main() -> None:
     ok = True
     test_writes()
+    test_dyn_overlap()
     test_vent()
     test_vent_auto()
     test_baseline_untouched()
