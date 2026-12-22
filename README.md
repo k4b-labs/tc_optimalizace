@@ -45,7 +45,7 @@ The panel itself is in Czech.
 | Night mode from / to / active | `select.tc_nocni_rezim_od`, `select.tc_nocni_rezim_do`, `binary_sensor.tc_nocni_rezim_aktivni` | power limiting |
 | Four curve points | `number.tc_ekv_voda_horni`, `number.tc_ekv_voda_spodni`, `number.tc_ekv_venkovni_spodni`, `number.tc_ekv_venkovni_horni` | rewriting the curve |
 | Calculated water temperature | `sensor.tc_ekv_voda_vypocet` | checking the curve |
-| Heating switch | `switch.tc_topeni` | floor pump pauses, house response |
+| Heating switch | `switch.tc_topeni` | heating in blocks, floor pump pauses, house response |
 | DHW temperature, requested temperature, switch | `sensor.tc_tuv_teplota`, `number.tc_tuv_pozadovana_teplota`, `switch.tc_tuv_zapnuto` | less frequent DHW heating |
 | Electric boiler, stages 1 and 2 | `binary_sensor.tc_bivalent_stupen_1`, `binary_sensor.tc_bivalent_stupen_2` | safeguards, consumption |
 | Summer mode active, its temperature | `binary_sensor.tc_letni_rezim`, `number.tc_letni_rezim_teplota` | summer mode threshold |
@@ -114,6 +114,7 @@ Safeguards act without approval in both Suggest and Automatic.
 |---|---|---|
 | **Power limiting** | Uses the heat pump's night mode (max 50 %) above a certain outdoor temperature. | Longer runs, fewer starts, better COP. |
 | **Wider tank hysteresis** | Raises the offset while the heat pump is heating and lowers it while idle, ±1 to ±4 °C. | Fewer tank heatings. |
+| **Heating in blocks** | When the house is warm enough, the floor stops and the offset drops so that the tank is not reheated. Heating resumes early enough for the house to stay warm. | Fewer tank heatings and starts. |
 | **Less frequent DHW heating** | After heating it turns the DHW switch off and back on when the water is about 5.5 °C below the requested temperature. | Fewer DHW heatings. |
 | **Longer floor pump pauses** | When the pump stops and the house is warm enough, it turns the Heating switch off until the house drops by 0.1 °C. | Fewer pump starts. |
 | **Lower water temperature** | Lowers the water by 1 °C at a time, separately for each outdoor temperature band. | Better COP. |
@@ -128,6 +129,12 @@ It also observes how the mode ends, at what percentage the compressor really run
 The outdoor threshold (−2 °C by default) moves when the limited power is not enough.
 
 **Hysteresis.** Starts at ±2 °C. If it helps, it tries wider steps; if not, a narrower one.
+
+**Heating in blocks.** When the floor pump stops and the house is at the requested temperature, the integration turns the Heating switch off and sets
+the offset to −10 °C (or the lowest value the PLC allows). The length comes from the measured house response: the time in which the house drops by 0.1 °C,
+minus the time before it starts warming up again. That is 1 to 4 hours, or 2 to 8 hours in the longer step. If the house drops by 0.1 °C sooner, heating
+resumes right away, with the water temperature from the tuned curve. If the house keeps cooling after a block more than it should, the next blocks get shorter. Blocks need a measured house response and are not used below −8 °C, in summer mode
+or while a safeguard is active. With blocks in use, floor pump pauses are not tried.
 
 **DHW.** **The requested DHW temperature never changes.** Heating is not postponed between 12:00 and 15:00, the warmest part of the day, nor on
 the weekday when the integration has seen the legionella protection run. The test starts only once that day is known from the data, or after
@@ -148,7 +155,12 @@ in summer mode, the threshold goes back up.
 </details>
 
 Tests run in rounds, five at most, because the changes influence each other. A round with no improvement means the best setting was found.
-It is checked again after 45 days.
+
+
+**After the best setting is found, the integration keeps running the heating by it** (blocks, hysteresis, curve and so on) and keeps measuring.
+Every day it compares the last 7 heating days with the first days on that setting, at a similar outdoor temperature. If heating consumption
+rises by 8 %, tank heatings by 30 %, DHW heatings by 40 % or the house is 0.25 °C colder, beyond random differences and on two days in a row, it starts
+searching again. The current setting stays in use meanwhile. It is also checked again after 45 days. The comparison needs at least 12 heating days.
 
 ## How changes are evaluated
 
@@ -181,7 +193,7 @@ a week with a kept change, the change is reverted.
 | Night mode does not activate | power limiting is no longer used |
 | Floor pump or DHW heating does not start after a pause | that change is no longer used |
 | More than 120 writes to the PLC in a day | hysteresis is not switched until midnight |
-| Integration stopped, turned off or removed | heating and DHW switched off temporarily are turned back on |
+| Integration stopped, turned off or removed | heating and DHW switched off temporarily are turned back on, the offset lowered during a block is restored |
 
 The integration does not control the main heat pump switch or emergency operation.
 
@@ -192,12 +204,16 @@ The **TČ Optimalizace** panel is in the sidebar:
 - **Status** – what is happening now and why, suggestions waiting for approval, modes and the main switch.
   **PLC writes today** expands into a list: what was written, from which value to which, why, and whether it succeeded.
   It also lists your own changes of the heat pump settings (made on the heat pump, in Home Assistant or by an automation).
+- **Optimization steps** – six steps with their state: what is done, what is happening now, what is waiting. Below them the changes already in use.
+- **What was found out about the house** – estimated heat loss, how fast the house cools down and warms up, why the heat pump starts often.
 - **Today and the last 24 hours** – DHW, tank heating, tank temperature, consumption, house.
 - **Charts** – by day, the last 48 hours, the last 24 hours of heating, DHW by hour.
 - **What is being tried, curve, summer mode** – the state of each change and the learned values.
 - **Comparison and history** – the baseline against the last three changes, and every change made so far.
 - **Before and after** – the baseline against the optimized operation, with charts, uncertainty and export to PDF or CSV (see below).
 - **House response, night mode, backups, log** – what the integration found out and did.
+
+Hourly charts, tests, curve, history, backups and the log are under **Podrobnosti** (Details).
 
 Click a legend item, a value or a table row to highlight it in the chart; click again or anywhere else to cancel. Tap or hover over a chart to see the numbers.
 
@@ -381,7 +397,7 @@ Zkratky: **TČ** = tepelné čerpadlo, **TUV** = teplá užitková voda, **AN** 
 | Noční režim od / do / aktivní | `select.tc_nocni_rezim_od`, `select.tc_nocni_rezim_do`, `binary_sensor.tc_nocni_rezim_aktivni` | omezení výkonu |
 | Čtyři body křivky | `number.tc_ekv_voda_horni`, `number.tc_ekv_voda_spodni`, `number.tc_ekv_venkovni_spodni`, `number.tc_ekv_venkovni_horni` | přepsání křivky |
 | Vypočtená teplota vody | `sensor.tc_ekv_voda_vypocet` | ověření křivky |
-| Vypínač Topení | `switch.tc_topeni` | pauzy čerpadla podlahy, odezva domu |
+| Vypínač Topení | `switch.tc_topeni` | topení v blocích, pauzy čerpadla podlahy, odezva domu |
 | Teplota TUV, požadovaná teplota, vypínač | `sensor.tc_tuv_teplota`, `number.tc_tuv_pozadovana_teplota`, `switch.tc_tuv_zapnuto` | méně časté ohřevy TUV |
 | Elektrokotel, 1. a 2. stupeň | `binary_sensor.tc_bivalent_stupen_1`, `binary_sensor.tc_bivalent_stupen_2` | pojistky, spotřeba |
 | Letní režim aktivní a jeho teplota | `binary_sensor.tc_letni_rezim`, `number.tc_letni_rezim_teplota` | hranice letního režimu |
@@ -449,6 +465,7 @@ Pojistky zasahují bez schválení v režimech Navrhovat i Automaticky.
 |---|---|---|
 | **Omezení výkonu** | Nad určitou venkovní teplotou použije noční režim TČ (max 50 %). | Delší běhy, méně startů, lepší COP. |
 | **Širší hystereze nádrže** | Když TČ topí, korekci zvedne, když stojí, sníží ji. Rozsah ±1 až ±4 °C. | Méně ohřevů AN. |
+| **Topení v blocích** | Když má dům požadovanou teplotu, podlaha se zastaví a korekce sníží, aby se AN nenahřívala. Topit se začne s předstihem, aby dům nevychladl. | Méně ohřevů AN a startů TČ. |
 | **Méně časté ohřevy TUV** | Po ohřevu vypne vypínač TUV a zapne ho, až voda klesne asi 5,5 °C pod požadovanou teplotu. | Méně ohřevů TUV. |
 | **Delší pauzy čerpadla podlahy** | Když se čerpadlo zastaví a v domě je dost teplo, vypne Topení, dokud dům neklesne o 0,1 °C. | Méně startů čerpadla. |
 | **Nižší teplota vody** | Snižuje vodu po 1 °C zvlášť pro každé pásmo venkovní teploty. | Lepší COP. |
@@ -463,6 +480,12 @@ Když ne, zkusí ho spustit posunutím času OD na nejbližší půlhodinu. Kdy�
 se posouvá, když omezený výkon nestačí.
 
 **Hystereze.** Začíná na ±2 °C. Když pomůže, zkusí širší stupně, když ne, užší.
+
+**Topení v blocích.** Když se čerpadlo podlahy zastaví a dům má požadovanou teplotu, integrace vypne Topení a nastaví korekci na −10 °C (nebo na nejnižší
+hodnotu, kterou PLC dovolí). Délka stání vychází ze změřené odezvy domu: za jak dlouho dům klesne o 0,1 °C, minus doba, než se po zapnutí začne ohřívat.
+Jsou to 1 až 4 hodiny, u delšího stupně 2 až 8 hodin. Když dům klesne o 0,1 °C dřív, topí se hned, a to s teplotou vody podle naladěné křivky.
+Když dům po bloku klesne víc, než má, další bloky se zkrátí.
+Bloky potřebují změřenou odezvu domu a nepoužívají se pod −8 °C, v letním režimu ani při zásahu pojistky. Když se používají bloky, pauzy čerpadla podlahy se už nezkouší.
 
 **TUV.** **Požadovaná teplota TUV se při zkouškách nikdy nemění.** Ohřev se neodkládá mezi 12. a 15. hodinou, v nejteplejší části dne, ani v den v týdnu,
 kdy integrace viděla běžet ochranu proti legionele. Zkouška začne, až je tento den z dat jasný, nejpozději po 10 dnech měření.
@@ -481,7 +504,11 @@ a jen když jsou známá pásma aspoň 8 °C od sebe.
 </details>
 
 Zkouší se v kolech, nejvýš v pěti, protože se úpravy navzájem ovlivňují. Kolo bez zlepšení znamená nejlepší nalezené nastavení.
-To se po 45 dnech znovu prověří.
+
+**Po nalezení nejlepšího nastavení integrace topí podle něj dál** (bloky, hystereze, křivka a další) a pořád měří. Každý den porovná posledních
+7 topných dní s prvními dny s tímto nastavením při podobné venkovní teplotě. Když spotřeba topení stoupne o 8 %, ohřevy AN o 30 %, ohřevy TUV o 40 %
+nebo je v domě o 0,25 °C chladněji, víc než o náhodné rozdíly a dva dny po sobě, začne hledat znovu. Do té doby platí dosavadní nastavení.
+Znovu ho prověří také po 45 dnech. Pro porovnání je potřeba aspoň 12 topných dní.
 
 ## Jak se změny vyhodnocují
 
@@ -513,7 +540,7 @@ Když výsledek není jasný, měří se dál, nejdéle dvojnásobek obvyklé do
 | Noční režim se neaktivuje | omezení výkonu se přestane používat |
 | Čerpadlo podlahy nebo ohřev TUV po pauze nenaběhne | tato úprava se přestane používat |
 | Víc než 120 zápisů do PLC za den | do půlnoci se nepřepíná hystereze |
-| Integrace se zastaví, vypne nebo odebere | dočasně vypnuté topení a ohřev TUV se zapnou zpět |
+| Integrace se zastaví, vypne nebo odebere | dočasně vypnuté topení a ohřev TUV se zapnou zpět, korekce snížená v bloku se vrátí |
 
 Hlavní vypínač TČ a nouzový provoz integrace neovládá.
 
@@ -522,11 +549,15 @@ Hlavní vypínač TČ a nouzový provoz integrace neovládá.
 - **Stav** – co se právě děje a proč, návrhy ke schválení, režimy a hlavní vypínač.
   **Zápisů do PLC dnes** se rozbalí na seznam: co se zapsalo, z jaké hodnoty na jakou, proč a jestli se to povedlo.
   Jsou tam i vaše vlastní změny nastavení TČ (na TČ, v Home Assistantu nebo z automatizace).
+- **Postup optimalizace** – šest kroků a jejich stav: co je hotové, co běží a co čeká. Pod nimi změny, které se už používají.
+- **Co se zjistilo o domě a topení** – odhad tepelných ztrát, jak rychle dům chladne a ohřívá se, proč TČ často startuje.
 - **Dnes a posledních 24 h** – TUV, ohřev AN, teplota nádrže, spotřeba, dům.
 - **Grafy** – vývoj po dnech, posledních 48 hodin, ohřevy za 24 hodin, TUV podle hodiny.
 - **Co se zkouší, křivka, letní režim** – stav jednotlivých úprav a naučené hodnoty.
 - **Porovnání a historie změn** – výchozí stav vedle posledních tří změn a všechny dosavadní změny.
 - **Odezva domu, noční režim, zálohy, záznam** – co integrace zjistila a udělala.
+
+Hodinové grafy, zkoušky, křivka, historie, zálohy a záznam jsou pod tlačítkem **Podrobnosti**.
 
 Kliknutí na popisek, hodnotu nebo řádek tabulky ji zvýrazní v grafu, dalším kliknutím nebo kliknutím kamkoli vedle se zvýraznění zruší. Klepnutí na graf nebo najetí myší ukáže čísla.
 

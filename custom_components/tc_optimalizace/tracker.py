@@ -400,7 +400,7 @@ class Tracker:
             b["tank_min"] = tank if b["tank_min"] is None else min(b["tank_min"], tank)
             b["tank_max"] = tank if b["tank_max"] is None else max(b["tank_max"], tank)
         tg = c.get("target")
-        if tg is not None:
+        if tg is not None and (c.get("korekce") or 0) > -9:      # při stání v bloku je vypočtená teplota snížená schválně
             b["target_sum"] += tg * dt
             b["target_n"] += dt
         k = c.get("korekce")

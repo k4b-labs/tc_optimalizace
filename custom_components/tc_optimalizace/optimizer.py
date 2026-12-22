@@ -26,6 +26,7 @@ from .const import (
     MODE_NAMES, MODE_SUGGEST,
 )
 from . import dhw as dhw_obs
+from . import watch
 from . import dyn as dyn_obs
 from . import night as night_obs
 from . import score
@@ -34,11 +35,13 @@ from .tracker import ON_PCT, Tracker, merge, new_bucket, summarize
 LEVERS = {
     "cap": "Omezení výkonu TČ (noční režim, max 50 %)",
     "hyst": "Širší hystereze nádrže (korekce ± při běhu / stání)",
+    "block": "Topení v blocích (dům má teplotu → podlaha i ohřev AN stojí, zapne se s předstihem)",
     "dhw": "Méně časté ohřevy TUV (požadovaná teplota zůstává)",
     "pump": "Delší pauzy čerpadla podlahy (Topení vypnout, dokud dům neklesne o 0,1 °C)",
 }
-LEVER_ORDER = ["cap", "hyst", "dhw", "pump"]
-LEVER_MAX = {"cap": 1, "hyst": 4, "dhw": 1, "pump": 2}
+LEVER_ORDER = ["cap", "hyst", "block", "dhw", "pump"]
+LEVER_MAX = {"cap": 1, "hyst": 4, "block": 2, "dhw": 1, "pump": 2}
+LEVER_SHORT = {"cap": "menší výkon", "hyst": "širší rozmezí teplot nádrže", "block": "topení v blocích", "pump": "delší pauzy podlahy", "dhw": "méně časté ohřevy TUV"}
 CURVE_WAIT = timedelta(days=21)          # nejdéle tak dlouho se čeká na doladění ostatních pásem
 MAX_ROUNDS = 5                          # kol zkoušek v jednom hledání
 RECHECK = timedelta(days=45)            # po této době se nejlepší nastavení znovu prověří
@@ -65,6 +68,10 @@ NIGHT_WAIT = timedelta(minutes=20)     # tolik se čeká, než se noční režim
 PUMP_PAUSE_MAX = timedelta(minutes=60)  # nejdelší pauza čerpadla podlahy, kterou integrace drží
 PUMP_RESUME_WAIT = timedelta(minutes=20)
 PUMP_DROP = 0.1                        # pauza trvá, dokud dům neklesne o tolik pod požadovanou
+BLOCK_KOR = -10                         # korekce během stání v bloku: vypočtená teplota klesne a AN se nenahřívá
+BLOCK_LIM = {1: (60, 240), 2: (120, 480)}  # nejkratší a nejdelší stání podle stupně (min)
+BLOCK_CUT = (0.25, 1.0)                 # o kolik se smí stání zkrátit podle toho, jak moc dům po blocích klesal
+BLOCK_MIN_OUT = -8.0                    # ve větším mrazu se neodkládá
 CURVE_REFIT = timedelta(days=7)
 SUMMER_REFIT = timedelta(days=14)
 SUMMER_MIN = 12.0                      # letní režim nikdy pod 12 °C
@@ -104,11 +111,13 @@ def lever_label(lever: str, v: int, dhw_set: float | None = None) -> str:
     """Název konkrétní hodnoty úpravy (0 = bez úpravy)."""
     if not v:
         return {"cap": "Bez omezení výkonu", "hyst": "Bez rozšíření hystereze nádrže",
-                "dhw": "Ohřev TUV řídí jen PLC", "pump": "Bez pauz čerpadla podlahy"}[lever]
+                "block": "Topí se průběžně", "dhw": "Ohřev TUV řídí jen PLC", "pump": "Bez pauz čerpadla podlahy"}[lever]
     if lever == "cap":
         return "Omezení výkonu TČ na 50 % (noční režim)"
     if lever == "hyst":
         return f"Hystereze nádrže širší o ±{v} °C"
+    if lever == "block":
+        return "Topení v blocích" + (" – delší" if v > 1 else "")
     if lever == "dhw":
         return "Méně časté ohřevy TUV" + (f" (ohřát, až klesne na {dhw_threshold(dhw_set):.1f} °C)".replace(".", ",") if dhw_set else "")
     return "Pauzy čerpadla podlahy" + (" – delší" if v > 1 else "")
@@ -121,7 +130,7 @@ def default_state() -> dict[str, Any]:
         "originals": None, "restore": False,
         "levers": {k: {"status": "untested", "result": None, "value": 0, "trial": None} for k in LEVER_ORDER},
         # hledání: kolo, co se v něm už zkoušelo, jestli přineslo změnu; nejlepší nalezené nastavení
-        "round": {"n": 1, "tried": [], "improved": False}, "best": None, "steps": [], "step_seq": 0, "water_ref": None,
+        "round": {"n": 1, "tried": [], "improved": False}, "best": None, "watch": {"date": None, "hits": 0, "res": None}, "steps": [], "step_seq": 0, "water_ref": None,
         "dyn": dyn_obs.new_state(),
         # řízená zkouška odezvy domu: stage "wait" / "off" (podlaha stojí) / "on" (ohřívá se zpět)
         "resp": {"status": "untested", "stage": None, "t0": None, "h0": None, "on": None,
@@ -144,7 +153,9 @@ def default_state() -> dict[str, Any]:
         # ekvitermní křivka: ověření vzorce PLC a proložení naučených pásem
         "cfit": {"n": 0, "ok": 0, "kor_in": 0, "kor_out": 0, "pts": None, "t": None, "result": None},
         # pauzy čerpadla podlahy přes vypínač Topení
-        "pump": {"prev": None, "pause": None, "owned": False, "resume": None, "fails": 0, "n": 0},
+        # block = stojí se kvůli topení v blocích; bt = odezva domu, se kterou se bloky plánují (změřená před zkouškou)
+        "pump": {"prev": None, "pause": None, "owned": False, "resume": None, "fails": 0, "n": 0, "block": 0, "bt": None,
+                 "cut": 1.0, "chk": None},     # cut = naučené zkrácení stání, chk = sledovaný pokles po posledním bloku
         # ohřev TUV – jen statistiky a vyhodnocení
         "dhw": dhw_obs.new_state(),
         # teplota pro letní režim: odhad teploty, nad kterou dům topení nepotřebuje
@@ -172,6 +183,12 @@ class Optimizer:
         self.mode = d.get("mode", self.mode)
         st = default_state()
         st.update(d.get("st", {}))
+        # aktualizace na verzi s topením v blocích: i po doladění se vrátit ke zkouškám, ať se vyzkouší
+        if "block" not in st["levers"] and st["phase"] != "baseline":
+            if st["levers"].get("hyst", {}).get("status") == "not_needed":
+                st["levers"]["block"] = {"status": "not_needed", "result": None, "value": 0}
+            elif st["phase"] == "curve":
+                st["phase"], st["best"] = "levers", None
         for k in LEVER_ORDER:
             lev = st["levers"].setdefault(k, {"status": "untested", "result": None})
             lev.setdefault("trial", None)
@@ -600,6 +617,11 @@ class Optimizer:
         if not self.control():
             return "Režim Jen měřit: vrací se dočasný zásah"
         e = self.st["exp"]
+        if self.blocking(now) and key == "korekce":
+            return "Topení v blocích: podlaha stojí, AN se zatím nenahřívá"
+        if key == "heat" and self.st["resp"]["status"] != "running" and self._value("block", now):
+            return ("Zkouška: " if e and e["lever"] == "block" else "") + "topení v blocích: " + (
+                "znovu topí, aby dům nevychladl" if want else "dům má požadovanou teplotu, podlaha stojí")
         test = "Zkouška: " if e and e["lever"] == {"korekce": "hyst", "heat": "pump", "dhw_on": "dhw"}.get(key, "cap") else ""
         if key == "heat":
             if self.st["resp"]["status"] == "running":
@@ -650,6 +672,8 @@ class Optimizer:
             value = data.get("value", self._first(lever))
             self.st["levers"][lever].update(status="testing", trial=value)
             self._tried(lever, value)
+            if lever == "block":
+                self.st["pump"]["bt"] = self._block_times()
             self.st["exp"] = {"lever": lever, "value": value, "start": now.isoformat(), "date": self.ldate(now)}
             self.st["phase"] = f"exp_{lever}"
             name = lever_label(lever, value, data.get("set"))
@@ -940,13 +964,17 @@ class Optimizer:
     def _tried(self, lever: str, value: int) -> None:
         self.st["round"]["tried"].append([lever, value])
 
-    def _candidate(self, now: datetime, vals: dict) -> tuple[str, int] | None:
+    def _candidate(self, now: datetime, vals: dict, keys: tuple | None = None) -> tuple[str, int] | None:
         """Další krok, který se v tomto kole ještě nezkoušel: o stupeň víc, jinak o stupeň míň."""
         tried = self.st["round"]["tried"] + self.st["failed"]
-        for k in LEVER_ORDER:
+        for k in keys or LEVER_ORDER:
             lev = self.st["levers"][k]
             v = int(lev["value"] or 0)
             if lev["status"] in ("broken", "not_needed", "waiting"):
+                continue
+            if k == "block" and (vals.get("heat") is None or not self._block_times() or not self._block_weather(vals)):
+                continue
+            if k == "pump" and self.st["levers"]["block"]["value"]:   # bloky dělají totéž a víc
                 continue
             if k == "pump" and vals.get("heat") is None or k == "dhw" and not self._dhw_ready(now, vals):
                 continue
@@ -980,6 +1008,12 @@ class Optimizer:
                     f"přibližně {score.pct(w / new - 1)}. ").replace(".", ",", 2)
         if lever == "cap" and value and s["run"]:
             return f"Jeden ohřev AN teď trvá asi {s['run']:.0f} min; s menším výkonem poběží TČ déle v kuse a účinněji. "
+        if lever == "block" and value:
+            t = self._block_times()
+            m = self._block_max(value, t)
+            return (f"Jakmile má dům požadovanou teplotu, podlaha se vypne a sníží se korekce, aby se AN nenahřívala, nejdéle na "
+                    f"{dyn_obs._hm(m.total_seconds() / 60)}. Zapne se s předstihem, protože dům klesne o 0,1 °C za {dyn_obs._hm(t['d1'])} "
+                    f"a ohřívat se začne až za {dyn_obs._hm(t['r1'])}. ")
         if lever == "dhw" and value:
             d = dhw_obs.stats(self.st["dhw"], now)
             if d.get("per_day"):
@@ -1065,15 +1099,35 @@ class Optimizer:
         self.st["exp"] = None
         self.st["phase"] = "levers"
 
+    def _reopen(self, now: datetime, msg: str) -> None:
+        """Znovu hledat: vyzkoušet i dřív zamítnuté stupně a prověřit teplotu vody. Do té doby platí dosavadní nastavení."""
+        self.st["best"], self.st["failed"] = None, []
+        self.st["round"] = {"n": 2, "tried": [], "improved": False}
+        self.st["phase"] = "levers"
+        for b in self.st["curve"].values():
+            if b["state"] == "found":
+                b["recheck"] = True
+        self.log(now, msg, "experiment")
+
+    def _watch(self, now: datetime, tr: Tracker) -> bool:
+        """Jednou denně porovná provoz s prvními dny po nalezení nejlepšího nastavení. True = zhoršilo se, hledá se znovu."""
+        w = self.st["watch"]
+        if w["date"] == self.ldate(now) or self.vent_now(now):
+            return False
+        w["date"] = self.ldate(now)
+        w["res"] = watch.compare(tr, self.st["best"]["t"], now)
+        w["hits"] = w["hits"] + 1 if w["res"]["worse"] else 0
+        if w["hits"] < watch.CONFIRM:
+            return False
+        self._reopen(now, f"Provoz se proti nejlepšímu nastavení zhoršil ({', '.join(w['res']['worse'])}) → začíná nové hledání")
+        return True
+
     def _round_done(self, now: datetime) -> None:
         """V pásmu je naladěno: další kolo, nebo je nalezené nejlepší nastavení."""
         r = self.st["round"]
         if self.st["best"]:
             if now - datetime.fromisoformat(self.st["best"]["t"]) >= RECHECK:
-                self.st["best"], self.st["failed"] = None, []
-                self.st["round"] = {"n": 2, "tried": [], "improved": False}
-                self.st["phase"] = "levers"
-                self.log(now, "Nejlepší nastavení se po čase znovu prověří", "experiment")
+                self._reopen(now, "Nejlepší nastavení se po čase znovu prověří")
             return
         if r["improved"] and r["n"] < MAX_ROUNDS:
             self.st["round"] = {"n": r["n"] + 1, "tried": [], "improved": False}
@@ -1081,9 +1135,10 @@ class Optimizer:
             self.log(now, f"Kolo {r['n']} přineslo změny → začíná kolo {r['n'] + 1} (úpravy se navzájem ovlivňují)", "experiment")
             return
         self.st["best"] = {"t": now.isoformat(), "round": r["n"], "config": self._config()}
+        self.st["watch"] = {"date": None, "hits": 0, "res": None}
         used = [lever_label(k, v) for k, v in self.st["best"]["config"]["levers"].items() if v]
         self.log(now, f"Nalezeno nejlepší nastavení (kolo {r['n']}): {', '.join(used) or 'bez úprav spínání'}, teplota vody podle "
-                      f"naučených pásem. Dál se hlídá a po {RECHECK.days} dnech se znovu prověří", "experiment")
+                      f"naučených pásem. Topí se podle něj dál. Když se provoz zhorší, začne hledat znovu, jinak ho prověří po {RECHECK.days} dnech", "experiment")
 
     def _strategy(self, now: datetime, tr: Tracker, vals: dict, out24: float | None) -> None:
         ph = self.st["phase"]
@@ -1097,7 +1152,7 @@ class Optimizer:
                               f"průměrný běh {base['run_h_avg'] or 0:.0f} min", "baseline")
                 self.st["baseline_m"] = score.metrics(base)
                 if per_day <= 10:
-                    for k in ("cap", "hyst"):
+                    for k in ("cap", "hyst", "block"):
                         self.st["levers"][k]["status"] = "not_needed"
                     self.log(now, "TČ nestartuje často, zkoušky omezení spínání TČ nejsou potřeba")
                 pump_day = (base["pump_starts"] or 0) / max(1.0, base["hours"] / 24)
@@ -1136,8 +1191,18 @@ class Optimizer:
             self._evaluate_exp(now, tr, vals)
             return
         if ph == "curve":
+            if self.st["best"] and self._watch(now, tr):
+                return
             if (self.st["resp"]["again"] or self.st["resp"]["status"] == "running") and self._resp_plan(now, vals, out24):
                 return
+            # bloky čekaly na odezvu domu nebo na slabší mráz
+            if (self.st["levers"]["block"]["status"] == "untested" and not self.st["pending"] and out24 is not None
+                    and out24 >= BLOCK_MIN_OUT + 2 and self._candidate(now, vals, ("block",))):
+                self._propose(now, "start_exp", f"Vyzkoušet: {lever_label('block', 1)}",
+                              self._expect("block", 1, tr, now) + "Několik dní se budou střídat dny se změnou a bez ní, pak se porovnají.",
+                              {"lever": "block", "value": 1})
+                if self.st["exp"] or self.st["pending"]:
+                    return
             lev = self.st["levers"]["cap"]
             if lev["status"] == "waiting" and out24 is not None and out24 >= self.cap_min_out() + 1:
                 self._propose(now, "start_exp", f"Vyzkoušet: {LEVERS['cap']}",
@@ -1283,12 +1348,19 @@ class Optimizer:
             self._step_close(now, m, "dům drží teplotu, zůstává" if good else "dům nedržel teplotu, vráceno", used=good, res=res)
             self.st["round"]["improved"] = self.st["round"]["improved"] or good
         self.st["water_ref"] = m
+        cut = self.st["pump"]["cut"]
+        if not comfort_ok and not at_limit and not s and duty < 0.7 and cut > 0.4 and self.st["levers"]["block"]["value"]:
+            # teplé vody je dost (podlaha běží jen část dne), dům klesá kvůli blokům: zkrátit je, ne přidávat teplotu
+            self.st["pump"]["cut"] = max(BLOCK_CUT[0], round(cut * 0.7, 3))
+            b["since"] = now.isoformat()
+            self.log(now, f"Pásmo {name}: dům po blocích klesal víc, než má → podlaha bude stát kratší dobu, teplota vody se nemění", "curve")
+            return
         if not comfort_ok or at_limit:
             if b["base"] < self.c(CONF_KOR_MAX):
                 b["base"] += 1
             b["state"], b["recheck"] = "found", False
             b["since"] = now.isoformat()
-            self.log(now, f"Pásmo {name}: dům nedržel teplotu (odchylka {dev:+.2f} °C, čerpadlo {duty * 100:.0f} %) "
+            self.log(now, f"Pásmo {name}: dům nedržel teplotu (odchylka {f"{dev:+.2f}".replace(".", ",")} °C, čerpadlo {duty * 100:.0f} %) "
                           f"→ korekce zpět na {b['base']:+d} °C", "curve")
             return
         if b["state"] == "found":
@@ -1310,7 +1382,7 @@ class Optimizer:
             b["since"] = now.isoformat()
             return
         self._propose(now, "curve_step", f"Snížit teplotu vody o 1 °C (pásmo {name})",
-                      f"Posledních dní dům držel teplotu (odchylka {dev:+.2f} °C, čerpadlo běželo {duty * 100:.0f} % času).",
+                      f"Posledních dní dům držel teplotu (odchylka {f"{dev:+.2f}".replace(".", ",")} °C, čerpadlo běželo {duty * 100:.0f} % času).",
                       {"band": name, "delta": -1})
 
     def _band(self, name: str, now: datetime) -> dict:
@@ -1339,6 +1411,8 @@ class Optimizer:
         """Ověřuje, že PLC počítá teplotu vody jako přímku mezi body (jinak se body neměnit)."""
         pts, tg, out = self._pts(vals), vals.get("target"), vals.get("out")
         if pts is None or tg is None or out is None:
+            return
+        if (vals.get("korekce") or 0) <= BLOCK_KOR + 1:      # stání v bloku: PLC může teplotu vody zdola omezit
             return
         cf = self.st["cfit"]
         e = tg - curve_line(pts, out)
@@ -1526,9 +1600,49 @@ class Optimizer:
     def _pump_wanted(self, now: datetime, vals: dict | None = None) -> bool:
         if vals and vals.get("summer_active"):
             return False
-        if not self._value("pump", now):
+        if self._value("block", now):
+            if vals and not self._block_weather(vals):
+                return False
+        elif not self._value("pump", now):
             return False
         return not (self.safe(now) or self.write_limited(now))
+
+    def _block_weather(self, vals: dict) -> bool:
+        return not vals.get("summer_active") and vals.get("out") is not None and vals["out"] >= BLOCK_MIN_OUT
+
+    def _block_times(self) -> dict | None:
+        """Za jak dlouho dům klesne o 0,1 °C a za jak dlouho se po zapnutí začne ohřívat. Bez toho se bloky neplánují."""
+        s = dyn_obs.stats(self.st["dyn"])
+        return {"d1": s["d1"], "r1": s["r1"]} if s["d1"] and s["r1"] is not None else None
+
+    def _block_max(self, value: int, t: dict | None) -> timedelta:
+        """Jak dlouho smí podlaha stát: než dům klesne o 0,1 °C, minus doba, než po zapnutí začne hřát."""
+        lo, hi = BLOCK_LIM[2 if value > 1 else 1]
+        if not t:
+            return timedelta(minutes=lo)
+        return timedelta(minutes=max(lo, min(hi, t["d1"] - t["r1"] * (0.5 if value > 1 else 1.0))) * self.st["pump"]["cut"])
+
+    def _block_learn(self, now: datetime, h: float | None, sp: float | None) -> None:
+        """Dům po zapnutí ještě chvíli chladne. Když klesne víc, než má, příští stání se zkrátí, jinak se pomalu vrací."""
+        p = self.st["pump"]
+        c = p["chk"]
+        if not c:
+            return
+        if self.vent_now(now) or h is None or sp is None:
+            p["chk"] = None
+            return
+        c["min"] = min(c["min"], h - sp)
+        r1 = (p["bt"] or {}).get("r1") or 120
+        if p["pause"] is None and now - datetime.fromisoformat(c["t"]) < timedelta(minutes=min(480, max(120, r1) + 60)):
+            return
+        k = 0.8 if c["min"] < -0.25 else 1.05 if c["min"] > -0.15 else 1.0
+        p["cut"] = round(max(BLOCK_CUT[0], min(BLOCK_CUT[1], p["cut"] * k)), 3)
+        p["chk"] = None
+
+    def blocking(self, now: datetime) -> bool:
+        """Právě se stojí v bloku (podlaha vypnutá, korekce snížená)."""
+        p = self.st["pump"]
+        return bool(p["pause"] and p["block"] and self.st["resp"]["status"] != "running" and not self.safe(now))
 
     def _pump_step(self, now: datetime, vals: dict) -> bool | None:
         """Vrátí požadovaný stav vypínače Topení (None = nesahat)."""
@@ -1546,11 +1660,13 @@ class Optimizer:
                 if h is not None and sp is not None and h < sp:
                     p["fails"] += 1
                     if p["fails"] >= 2:
-                        self.st["levers"]["pump"].update(status="broken", value=0, trial=None)
-                        if self.st["exp"] and self.st["exp"]["lever"] == "pump":
+                        for k in ("pump", "block"):
+                            self.st["levers"][k].update(status="broken", value=0, trial=None)
+                        if self.st["exp"] and self.st["exp"]["lever"] in ("pump", "block"):
                             self._step_close(now, None, "čerpadlo se po pauze nerozběhlo", used=False)
                             self._next_phase(now)
-                        self.log(now, "Po zapnutí Topení čerpadlo podlahy nenaběhlo → pauzy čerpadla nepoužívám", "safety")
+                        self.log(now, "Po zapnutí Topení čerpadlo podlahy nenaběhlo → pauzy ani topení v blocích nepoužívám", "safety")
+        self._block_learn(now, h, sp)
         wanted = self._pump_wanted(now, vals)
         if p["pause"]:
             start = datetime.fromisoformat(p["pause"])
@@ -1558,6 +1674,8 @@ class Optimizer:
             if not wanted or h is None or sp is None or cold or now - start >= self._pause_max(now):
                 p["pause"] = None
                 p["resume"] = now.isoformat() if cold else None
+                p["chk"] = {"t": now.isoformat(), "min": h - sp} if p["block"] and h is not None and sp is not None else None
+                p["block"] = 0
                 return True
             return False
         if p["owned"]:
@@ -1566,12 +1684,14 @@ class Optimizer:
                 return None
             return True
         if wanted and heat and prev and pump is False and h is not None and sp is not None and h >= sp - 0.05:
-            p.update(pause=now.isoformat(), owned=True, n=p["n"] + 1)
+            p.update(pause=now.isoformat(), owned=True, n=p["n"] + 1, block=self._value("block", now))
             return False
         return None
 
     def _pause_max(self, now: datetime) -> timedelta:
         """Nejdelší pauza podlahy; delší stupeň se řídí změřenou odezvou domu."""
+        if self.st["pump"]["block"]:
+            return self._block_max(self.st["pump"]["block"], self.st["pump"]["bt"] or self._block_times())
         if self._value("pump", now) < 2:
             return PUMP_PAUSE_MAX
         d1 = dyn_obs.stats(self.st["dyn"])["d1"]
@@ -1704,6 +1824,8 @@ class Optimizer:
             d["dhw_on"] = sw
         if heat is not None:
             d["heat"] = heat
+        if self.blocking(now):
+            d["korekce"] = BLOCK_KOR
         times = self._night_times(now, cap, vals)
         if times:
             d["night_from"], d["night_to"] = times
@@ -1766,8 +1888,9 @@ class Optimizer:
         elif out["stage"] == "resp":
             add("Měří odezvu domu: podlaha se jednou nechá stát, dokud dům neklesne o 0,2 °C, pak se topení zase zapne.")
         elif out["stage"] == "best":
-            add("Další úpravy už nic nezlepšily, tohle je nejlepší nalezené nastavení. Dál hlídá teplotu v domě a po "
-                f"{RECHECK.days} dnech nastavení znovu prověří.")
+            add("Další úpravy už nic nezlepšily, tohle je nejlepší nalezené nastavení. Topí se podle něj dál, každý den se "
+                f"měří a porovnává. Když se něco zhorší, začne hledat znovu, jinak nastavení prověří po {RECHECK.days} dnech.")
+            add(self._watch_text())
         elif ph == "curve":
             s = self._step_running("water")
             add(f"Ladí teplotu vody{' – zkouší: ' + s['title'] if s else ''}. Každá změna potřebuje aspoň "
@@ -1779,6 +1902,53 @@ class Optimizer:
         if self.st["pending"]:
             add("Čeká na vaše schválení návrhu.")
         return out
+
+    def _watch_text(self) -> str:
+        r = self.st["watch"]["res"]
+        if not r or not r["ok"]:
+            return "Zhoršení se začne posuzovat, až bude dost srovnatelných topných dní (nejméně 12)."
+        if r["worse"]:
+            return f"Poslední dny vyšly hůř: {', '.join(r['worse'])}. Čeká se na potvrzení."
+        return "Posledních 7 topných dní proti prvním: " + ", ".join(
+            f"{n} {score.pct(r[k])}" for k, n in (("e", "spotřeba topení"), ("an", "ohřevy AN")) if r[k] is not None) + ". V pořádku."
+
+    def plan(self, now: datetime, tr: Tracker) -> list[dict]:
+        """Postup optimalizace v krocích: state = done / now / wait, text = výsledek nebo co se děje."""
+        st, ph, lv = self.st, self.st["phase"], self.st["levers"]
+        base, r = ph == "baseline", st["resp"]
+        steps = []
+        n, days = self._baseline_days(now, tr), int(self.c(CONF_BASELINE_DAYS))
+        steps.append(("Změřit, jak topení běží teď", "now" if base else "done", f"{min(n, days)} z {days} dní" if base else "hotovo"))
+        rs = r["status"]
+        steps.append(("Zjistit, jak rychle dům chladne a ohřívá se",
+                      "now" if rs == "running" else "done" if rs in ("done", "skipped") else "wait",
+                      {"running": "právě se měří", "done": "hotovo", "skipped": "přeskočeno"}.get(rs, "čeká na zopakování" if r["again"] else "čeká")))
+
+        def group(keys: tuple) -> tuple[str, str]:
+            word = {"accepted": "používá se", "rejected": "nepomohlo", "not_needed": "není potřeba", "testing": "zkouší se",
+                    "awaiting": "čeká na schválení", "skipped": "zamítnuto", "broken": "nefunguje", "waiting": "čeká na oteplení"}
+            shown = [k for k in keys if not (k == "pump" and lv["block"]["value"])]
+            text = " · ".join(f"{LEVER_SHORT[k]}: {word.get(lv[k]['status'], 'čeká')}" for k in shown)
+            if any(lv[k]["status"] in ("testing", "awaiting") for k in shown):
+                return "now", text
+            # po prvním kole nebo při ladění křivky už je tahle část vyzkoušená
+            over = ph == "curve" or all(lv[k]["status"] not in ("untested", "waiting") for k in shown)
+            return ("done" if over and not base else "wait"), text
+        steps.append(("Snížit počet startů TČ", *group(("cap", "hyst", "block", "pump"))))
+        steps.append(("Snížit počet ohřevů TUV", *group(("dhw",))))
+        found = [b for b in st["curve"].values() if b["state"] == "found"]
+        steps.append(("Najít nejnižší teplotu vody (ekvitermní křivka)",
+                      "done" if st["best"] else "now" if ph == "curve" else "wait",
+                      f"naladěno {len(found)} z {len(st['curve'])} pásem venkovní teploty" if st["curve"] else "čeká"))
+        steps.append(("Topit podle nejlepšího nastavení a hlídat, jestli se nezhoršuje", "now" if st["best"] else "wait",
+                      self._watch_text() if st["best"]
+                      else f"kolo {st['round']['n']}: kroky se opakují, dokud se něco zlepšuje"))
+        p = st["pending"]
+        if p:                                            # krok, který čeká na schválení
+            lever = p["data"].get("lever")
+            i = 1 if p["kind"] == "resp" else 3 if lever == "dhw" else 2 if lever else 4
+            steps[i] = (steps[i][0], "now", "čeká na vaše schválení")
+        return [{"name": a, "state": b, "text": c} for a, b, c in steps]
 
     # ------------------------------------------------------------ popis stavu
     def _status(self, now: datetime) -> str:
@@ -1803,7 +1973,9 @@ class Optimizer:
         elif ph == "levers":
             txt = "Připravuje další test"
         else:
-            txt = "Nejlepší nastavení nalezeno, hlídá ho" if self.st["best"] else "Ladí teplotu vody"
+            txt = "Topí podle nejlepšího nastavení a hlídá, jestli se nezhoršuje" if self.st["best"] else "Ladí teplotu vody"
+        if self.blocking(now):
+            txt += " · dům je vyhřátý, podlaha i ohřev AN teď stojí"
         if self.st["pending"]:
             txt += " · čeká na schválení"
         return f"{pre}: {txt.lower()}" if pre else txt

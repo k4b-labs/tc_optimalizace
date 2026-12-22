@@ -41,10 +41,10 @@ def _rel(a: float | None, b: float | None) -> float | None:
 
 # co která úprava může ovlivnit (zbytek je při porovnání jen náhodný rozdíl dnů, do skóre se nebere)
 SCOPE = {"dhw": ("e", "tuv"), "hyst": ("e", "an", "starts", "pump"), "pump": ("e", "an", "starts", "pump"),
-         "cap": ("e", "an", "starts", "pump")}
+         "cap": ("e", "an", "starts", "pump"), "block": ("e", "an", "starts", "pump")}
 
 
-HEAT_LEVERS = ("hyst", "pump", "cap")
+HEAT_LEVERS = ("hyst", "pump", "cap", "block")
 
 
 def heat_ratio(m: dict, ref: dict) -> float | None:

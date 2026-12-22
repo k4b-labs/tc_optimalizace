@@ -428,6 +428,91 @@ def test_dyn_overlap() -> None:
     print("[odezva] navazující stání podlahy se zapíše  OK")
 
 
+def test_block() -> None:
+    """Topení v blocích: méně ohřevů AN bez vyšší spotřeby a chladu, po bloku se vše vrátí, vypnutí a přechod ze starší verze."""
+    from tco import insight, score
+    res, off = {}, {}
+    for v in (0, 1):
+        seen = {"n": 0, "bad": 0}
+
+        def day(d, opt, house, t, v=v):
+            if d == 0:
+                opt.st["phase"], opt.st["originals"] = "hold", None
+                opt.st["resp"]["status"] = "done"
+                opt.st["levers"]["block"].update(status="accepted" if v else "rejected", value=v)
+                opt.st["pump"]["bt"] = {"d1": 450, "r1": 240}
+                step = house.step
+
+                def watch(t2):
+                    step(t2)
+                    if house.korekce == -10:
+                        seen["n"] += 1
+                        seen["bad"] += house.heat        # snížená korekce jen když podlaha stojí
+                house.step = watch
+        opt, tr, h, _ = run(10, "auto", House(), on_day=day)
+        now = START + timedelta(days=10)
+        res[v] = score.metrics(summarize(tr.window(START + timedelta(days=2), now)))
+        off[v] = seen
+        assert len(insight.findings(tr, now, h.readings(now), opt.st["dyn"])) >= 4
+        assert insight.findings(Tracker(TZ), now, {}, Optimizer({}, TZ).st["dyn"]), "bez dat nesmí spadnout"
+    a, b = res[0], res[1]
+    print(f"[bloky] ohřevy AN {a['an']:.1f} → {b['an']:.1f}, spotřeba {a['e_h']:.1f} → {b['e_h']:.1f} kWh, dům {a['dev']:+.2f} → {b['dev']:+.2f}")
+    assert b["an"] < 0.75 * a["an"] and b["e_h"] / b["dd"] <= 1.02 * a["e_h"] / a["dd"], (a, b)
+    assert b["dev"] > a["dev"] - 0.1 and b["below"] < 0.03, (a, b)
+    assert off[0]["n"] == 0 and off[1]["n"] > 100 and off[1]["bad"] <= 60, off
+    # vypnutí uprostřed bloku: topení i korekce zpět
+    t = now
+    opt.st["pump"].update(pause=t.isoformat(), owned=True, block=1)
+    assert opt.blocking(t) and "Topení v blocích" in opt.why("korekce", -10, t)
+    h.heat, h.korekce = False, -10
+    assert opt.settled(h.readings(t), 0.0)["korekce"] == 0
+    opt.set_enabled(False, t, 0.0)
+    d = opt.tick(t, tr, h.readings(t))
+    assert d["heat"] is True and d["korekce"] == 0 and not opt.blocking(t), d
+    # starší verze s nalezeným nejlepším nastavením bloky ještě vyzkouší
+    old = opt.to_dict()
+    old["st"]["levers"].pop("block")
+    old["st"].update(phase="curve", best={"t": t.isoformat(), "round": 1, "config": {}})
+    new = Optimizer({}, TZ)
+    new.load(json.loads(json.dumps(old)))
+    assert new.st["phase"] == "levers" and not new.st["best"] and new.st["levers"]["block"]["status"] == "untested"
+    assert len(new.plan(t, tr)) == 6
+
+
+def test_watch() -> None:
+    """Po nalezení nejlepšího nastavení se topí podle něj dál; hledá se znovu, jen když se provoz opravdu zhorší."""
+    from tco.tracker import new_bucket
+
+    def play(worse_e: float, worse_an: float, colder: float = 0.0, warm: float = 0.0, days: int = 20) -> tuple:
+        opt, tr = Optimizer({"mode": "auto"}, TZ), Tracker(TZ)
+        opt.st.update(phase="curve", best={"t": START.isoformat(), "round": 2, "config": {}})
+        opt.st["levers"]["block"].update(status="accepted", value=1)
+        opt.st["curve"] = {"x": {"state": "found", "base": -1, "low": -1, "since": START.isoformat()}}
+        for i in range(1, days + 1):
+            t, late = START + timedelta(days=i), i >= 10
+            out = 1.0 + (i * 7 % 5) * 0.6 + (warm if late else 0.0)
+            dd, noise = 22.0 - out, 1 + 0.03 * ((i * 3 % 5) - 2)
+            tr.days[t.strftime("%Y-%m-%d")] = {
+                **new_bucket(), "s": 86400.0, "heat_s": 30000.0, "e_h": dd * noise * (1 + worse_e * late), "q_h": 3.6 * dd * noise,
+                "an_n": 86400.0, "an_starts": round(dd * 0.4 * noise * (1 + worse_an * late)), "an_run_s": 9000.0, "e_d": 3.0 + i % 3,
+                "tuv_starts": 2, "dd": dd, "out_sum": out * 86400, "out_n": 86400.0, "sp_n": 86400.0,
+                "dev_sum": -colder * late * 86400, "prof": {"curve": 86400.0}}
+            if opt._watch(t + timedelta(days=1, hours=1), tr):
+                return i, opt
+        return None, opt
+    ok, opt = play(0.0, 0.0)
+    assert ok is None and opt.st["best"] and opt.st["watch"]["res"]["ok"], opt.st["watch"]
+    assert "V pořádku" in opt._watch_text() and opt._value("block", START) == 1, "nejlepší nastavení se má dál používat"
+    assert play(0.0, 0.0, warm=2.0)[0] is None, "jiné počasí není zhoršení"
+    assert play(0.0, 0.0, warm=9.0)[1].st["watch"]["res"]["ok"] is False, "jiné počasí se neporovnává"
+    for a in ((0.2, 0.0), (0.0, 0.8), (0.0, 0.0, 0.4)):
+        n, opt = play(*a)
+        assert n and 12 <= n <= 18, (a, n, opt.st["watch"])
+        assert opt.st["phase"] == "levers" and not opt.st["best"] and opt.st["curve"]["x"]["recheck"], opt.st["phase"]
+        assert "zhoršil" in opt.st["log"][-1]["msg"] and opt._value("block", START) == 1, opt.st["log"][-1]
+        print("[hlídání]", a, "den", n, opt.st["log"][-1]["msg"])
+
+
 def test_vent() -> None:
     _vent(False)
 
@@ -577,6 +662,8 @@ def main() -> None:
     ok = True
     test_writes()
     test_dyn_overlap()
+    test_block()
+    test_watch()
     test_vent()
     test_vent_auto()
     test_baseline_untouched()
@@ -604,7 +691,9 @@ def main() -> None:
     print("    páky:", {k: v["status"] for k, v in lev.items()}, " křivka:", opt.st["curve"], " zápisů:", st["writes"])
     assert lev["cap"]["status"] != "untested" and lev["cap"]["result"], lev["cap"]
     assert lev["hyst"]["status"] in ("accepted", "rejected"), lev["hyst"]
-    assert lev["pump"]["status"] in ("accepted", "rejected", "not_needed"), lev["pump"]
+    assert lev["block"]["status"] in ("accepted", "rejected"), lev["block"]
+    # čerpadlo se nezkouší, když se používají bloky
+    assert lev["pump"]["status"] in ("accepted", "rejected", "not_needed") or lev["block"]["value"], lev["pump"]
     print("    čerpadlo:", lev["pump"].get("result", {}) and lev["pump"]["result"].get("reason"), " pauz:", opt.st["pump"]["n"])
     print("    křivka PLC ověřena:", opt.curve_verified(), " proložení:", opt.st["cfit"]["result"],
           f" body teď {h.w_hi:.0f}/{h.w_lo:.0f}, korekce {h.korekce}")
@@ -674,12 +763,12 @@ def main() -> None:
         seen["lo"].append(house.w_lo)
     hot = House(swing=8.0)
     hot.w_hi, hot.w_lo = 44.0, 30.0              # zbytečně teplá voda, je co ladit
-    opt, tr, h, st = run(100, "auto", hot, on_day=watch)
+    opt, tr, h, st = run(125, "auto", hot, on_day=watch)
     fits = [e["msg"] for e in opt.st["log"] if "Ekvitermní křivka" in e["msg"]]
     print(f"[7] Proměnlivé počasí: pásma {({k: (v['base'], v['state']) for k, v in opt.st['curve'].items()})}")
     for m in fits:
         print("     -", m)
-    lastw = summarize(tr.window(START + timedelta(days=93), START + timedelta(days=100)))
+    lastw = summarize(tr.window(START + timedelta(days=118), START + timedelta(days=125)))
     print(f"    body teď {h.w_hi:.0f}/{h.w_lo:.0f} (rozsah horní {min(seen['hi']):.0f}–{max(seen['hi']):.0f}), korekce {h.korekce}, "
           f"pod požadovanou {lastw['below_frac'] * 100:.1f} % času")
     assert fits, "křivka se měla proložit"

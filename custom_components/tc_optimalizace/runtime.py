@@ -20,6 +20,7 @@ from .const import (
 )
 from . import dhw as dhw_obs
 from . import dyn as dyn_obs
+from . import insight
 from . import report
 from . import score
 from . import night as night_obs
@@ -202,6 +203,16 @@ class Runtime:
 
     async def release_heating(self) -> None:
         """Topení a ohřev TUV dočasně vypnuté integrací se při jejím zastavení hned zapnou zpět."""
+        now = dt_util.utcnow()
+        if self.opt.blocking(now) and "korekce" in self.ents:      # stání v bloku má sníženou korekci
+            eid, kor = self.ents["korekce"], float(self.opt.base_korekce(self.tracker.out_avg(now)))
+            rec = self._note(now, eid, kor, "Integrace se zastavuje: vrací se dočasný zásah")
+            try:
+                await asyncio.wait_for(self._call(eid, kor), WRITE_TIMEOUT)
+                rec["ok"] = True
+            except Exception as err:
+                rec.update(ok=False, err=(str(err) or type(err).__name__)[:200])
+                _LOGGER.warning("TČ Optimalizace: vrácení korekce při zastavení selhalo: %s", err)
         for st, key, hold in ((self.opt.st["pump"], "heat", "pause"), (self.opt.st["dhwc"], "dhw_on", "hold")):
             if not st["owned"] or key not in self.ents:
                 continue
@@ -264,6 +275,10 @@ class Runtime:
             if have is None:                                 # nenačtená (start HA, výpadek): nevíme, jestli je co měnit
                 pending += 1
                 continue
+            if key == "korekce":                             # nejnižší povolená korekce se bere z PLC
+                st = self.hass.states.get(self.ents[key])
+                lo = st.attributes.get("min") if st else None
+                want = max(want, float(lo)) if isinstance(lo, (int, float)) else want
             if key in ("korekce", "w_hi", "w_lo", "o_lo", "o_hi"):
                 same = have is not None and abs(have - want) < 0.5
             else:
@@ -552,6 +567,7 @@ class Runtime:
             "band": band_of(tr.out_avg(now)), "entities": self.ents, "settings": self.cfg,
             "has_real_power": "el_power" in self.ents,
             "enabled": st["enabled"], "backups": st["backups"][::-1], "now_items": self.current_items(False), "job": st["job"],
+            "plan": self.opt.plan(now, tr), "insight": insight.findings(tr, now, vals, st["dyn"]),
             "progress": self.opt.progress(now, tr), "round": st["round"], "best": st["best"],
             "steps": st["steps"][::-1], "step_now": self.opt.exp_metrics(now, tr),
             "base_m": st["baseline_m"] or (score.metrics(base) if base and base["hours"] >= 6 else None),

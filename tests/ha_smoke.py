@@ -329,6 +329,16 @@ async def main() -> None:
     assert hass.states.get("switch.tc_topeni").state == "on", "Topení se musí zapnout zpět"
     assert rt.opt.mode == "measure"
 
+    # --- zastavení uprostřed topení v blocích: vrátí se topení i korekce
+    hass.states.async_set("number.tc_ekv_korekce", "-10.0")
+    hass.states.async_set("switch.tc_topeni", "off")
+    rt.opt.st["pump"].update(owned=True, pause=dt_util.utcnow().isoformat(), block=1)
+    rt.opt.st["safe_until"] = None
+    await rt.release_heating()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert float(hass.states.get("number.tc_ekv_korekce").state) == 0.0, "korekce se po bloku musí vrátit"
+    assert hass.states.get("switch.tc_topeni").state == "on"
+
     # --- odebrání integrace: znovu nastavit „cizí“ hodnoty a ověřit, že se vrátí původní
     hass.states.async_set("number.tc_ekv_korekce", "3.0")
     rt.opt.st["pump"].update(owned=True, pause=dt_util.utcnow().isoformat())

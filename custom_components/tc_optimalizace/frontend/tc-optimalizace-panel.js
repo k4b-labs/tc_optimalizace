@@ -238,7 +238,7 @@ const repNotes = (r) => [
 ];
 // co je nastavené jinak než na začátku
 const repSetup = (d) => {
-  const o = d.originals || {}, v = d.values || {}, out = (d.levers || []).filter((l) => l.status === "accepted").map((l) => l.label);
+  const o = d.originals || {}, v = d.values || {}, out = (d.levers || []).filter((l) => l.value && l.status !== "broken" && l.status !== "not_needed").map((l) => l.label);
   const bands = Object.entries(d.curve || {}).filter(([, b]) => b.base !== Math.round(o.korekce || 0)).map(([n, b]) => `${n}: ${b.base > 0 ? "+" : b.base < 0 ? "−" : ""}${Math.abs(b.base)} °C`);
   if (bands.length) out.push(`Korekce teploty vody podle venkovní teploty (${bands.join("; ")})`);
   [["w_hi", "horní teplota vody"], ["w_lo", "spodní teplota vody"], ["o_lo", "spodní venkovní teplota"], ["o_hi", "horní venkovní teplota"]].forEach(([k, n]) => {
@@ -463,7 +463,10 @@ class TcOptimalizacePanel extends HTMLElement {
     this._hover = null;
     this._mark();
   }
-  _goto(id) { this.shadowRoot.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" }); }
+  _goto(id) {
+    if (!this.shadowRoot.getElementById(id) && !this._open.has("det")) { this._open.add("det"); this._render(); }   // karta je v Podrobnostech
+    this.shadowRoot.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
   _mark() {
     this.shadowRoot.querySelectorAll(".card[id]").forEach((card) => {
       const pin = this._pin[card.id], now = this._hover?.[0] === card.id ? this._hover[1] : pin;
@@ -670,11 +673,17 @@ class TcOptimalizacePanel extends HTMLElement {
       button.chip{border:none;padding:4px 10px;font-size:12px}
       ${this.clientWidth && this.clientWidth < NARROW ? ".wrap{padding:8px;gap:8px} .card{padding:12px} .kpis{grid-template-columns:repeat(auto-fit,minmax(112px,1fr))}" : ""}
       .err{color:var(--error-color)}
+      .steps{list-style:none;margin:0;padding:0} .steps li{display:flex;gap:10px;padding:7px 0;font-size:14px} .steps b{font-weight:500}
+      .steps i{flex:none;width:24px;height:24px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-style:normal;font-size:12px;box-sizing:border-box;border:1px solid var(--divider-color);color:var(--secondary-text-color)}
+      .steps .done i{background:var(--success-color,#43a047);border-color:transparent;color:#fff} .steps .now i{border:2px solid var(--primary-color);color:var(--primary-color)}
+      .steps .wait b{font-weight:400;color:var(--secondary-text-color)}
+      .fact{padding:8px 0;border-top:1px solid var(--divider-color);font-size:14px} .fact:first-of-type{border-top:none;padding-top:0} .fact .muted,.fact b{display:block} .fact b{font-weight:500;font-size:15px}
+      .det{grid-column:1/-1;padding:14px;font-size:15px;text-align:left}
     `;
     let body;
     if (this._err) body = `<div class="wrap"><div class="card wide err">Chyba: ${esc(this._err)}</div></div>`;
     else if (!d) body = `<div class="wrap"><div class="card wide">Načítám…</div></div>`;
-    else body = `<div class="wrap">${this._status(d, admin)}${this._kpis(d)}${this._report(d)}${this._daysChart(d)}${this._hoursChart(d)}${this._an(d)}${this._dhw(d)}${this._levers(d)}${this._curve(d)}${this._summer(d)}${this._compare(d)}${this._history(d)}${this._dyn(d)}${this._night(d)}${this._backups(d, admin)}${this._log(d)}${this._about(d)}</div>`;
+    else body = `<div class="wrap">${this._status(d, admin)}${this._plan(d)}${this._insight(d)}${this._report(d)}${this._kpis(d)}${this._daysChart(d)}${this._more()}${this._open.has("det") ? `${this._hoursChart(d)}${this._an(d)}${this._dhw(d)}${this._levers(d)}${this._curve(d)}${this._summer(d)}${this._compare(d)}${this._history(d)}${this._dyn(d)}${this._night(d)}${this._backups(d, admin)}${this._log(d)}${this._about(d)}` : ""}</div>`;
     const ico = (path) => `<svg viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="${path}"/></svg>`;
     const head = this._card ? "" : `<header><button class="ico" id="sidebar" aria-label="Postranní menu" hidden>${ico("M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z")}</button><h1>TČ Optimalizace</h1>
       <button class="ico" id="more" aria-label="Další možnosti" aria-haspopup="menu">${ico("M12 8a2 2 0 1 0 0-4 2 2 0 0 0 0 4m0 2a2 2 0 1 0 0 4 2 2 0 0 0 0-4m0 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4")}</button>
@@ -768,6 +777,26 @@ class TcOptimalizacePanel extends HTMLElement {
         <li>Po změně, která pomohla, se zkusí další stupeň. Když se v kole něco zlepšilo, začne další kolo, protože se úpravy navzájem ovlivňují. Kolo bez zlepšení znamená nejlepší nalezené nastavení.</li>
         <li>Když dům s přijatou změnou dvakrát za týden nedrží teplotu, změna se sama vrátí a znovu se zkusí až při dalším prověření.</li>
         <li>Teplota vody se snižuje po 1 °C zvlášť pro každé pásmo venkovní teploty, dokud dům drží teplotu. Z toho se nastaví všechny čtyři body ekvitermní křivky.</li></ul>` : ""}</div></div>`;
+  }
+
+  // postup optimalizace v krocích a co se z výsledků už používá
+  _plan(d) {
+    if (!d.plan) return "";
+    const mark = { done: "✓", now: "●", wait: "" }, word = { done: "hotovo", now: "teď", wait: "čeká" };
+    const rows = d.plan.map((s, i) => `<li class="${s.state}"><i aria-label="${word[s.state]}">${mark[s.state] || i + 1}</i><div><b>${esc(s.name)}</b><span class="sub">${esc(s.text)}</span></div></li>`).join("");
+    const used = repSetup(d);
+    return `<div class="card" id="plan"><h2>Postup optimalizace</h2><ol class="steps">${rows}</ol>
+      <div style="margin-top:12px;font-size:14px"><b>Co už pomohlo a používá se</b>${used.length ? `<ul class="f">${used.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : '<div class="muted">Zatím nic, topí se s původním nastavením.</div>'}</div></div>`;
+  }
+
+  _insight(d) {
+    if (!d.insight?.length) return "";
+    return `<div class="card" id="insight"><h2>Co se zjistilo o domě a topení</h2>${d.insight.map((x) => `<div class="fact"><span class="muted">${esc(x.k)}</span><b>${esc(x.v)}</b>${x.t ? `<span class="sub">${esc(x.t)}</span>` : ""}</div>`).join("")}</div>`;
+  }
+
+  _more() {
+    const o = this._open.has("det");
+    return `<button class="det" data-open="det" aria-expanded="${o}">${o ? "▾ Skrýt podrobnosti" : "▸ Podrobnosti: ohřevy, zkoušky, křivka, zálohy, záznam změn"}</button>`;
   }
 
   // větrání: zadá se, kdy začalo; ovlivněné hodiny a měření odezvy se pak nepočítají
@@ -1115,7 +1144,7 @@ class TcOptimalizacePanel extends HTMLElement {
   }
 
   _levers(d) {
-    const color = { cap: C.cap, hyst: C.an, dhw: C.tuv, pump: C.house };
+    const color = { cap: C.cap, hyst: C.an, block: C.tank, dhw: C.tuv, pump: C.house };
     const rows = d.levers.map((l) => {
       const now = d.exp && d.exp.lever === l.key ? `<span class="sub">dnes ${d.exp_arm === "test" ? "se změnou" : "bez změny"}</span>` : "";
       return `<tr><td>${dot(color[l.key] || C.house)}${esc(l.name)}</td><td class="l">${esc(l.label)}</td><td class="l">${esc(l.status_name)}${now}</td><td class="l">${l.result?.better ? effects(l.result.better, "good") || "—" : esc(l.result?.reason || "—")}</td><td class="l">${effects(l.result?.worse, "bad") || "—"}</td></tr>`;
