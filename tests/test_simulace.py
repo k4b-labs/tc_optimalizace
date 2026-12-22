@@ -398,6 +398,93 @@ def test_writes() -> None:
     print("[11] Přehled zápisů do PLC  OK")
 
 
+def test_vent() -> None:
+    _vent(False)
+
+
+def test_vent_auto() -> None:
+    _vent(True)
+
+
+def _vent(auto: bool) -> None:
+    """Větrání: měření odezvy se vyřadí a zopakuje, ovlivněné hodiny nejdou do zkoušek, pojistka nemění křivku."""
+    from tco import dyn
+    seen: dict = {"aired": None, "stages": []}
+    house = House()
+    orig = house.step
+
+    def step(t):
+        orig(t)
+        r = seen["opt"].st["resp"] if seen.get("opt") else {}
+        if r.get("stage") == "off" and not seen["aired"] and t - datetime.fromisoformat(r["t0"]) > timedelta(minutes=60):
+            seen["aired"] = t
+            if not auto:
+                house.th -= 0.9
+                seen["opt"].vent(t, 0)
+                assert r["bad"]
+        if auto and seen["aired"] and t - seen["aired"] < timedelta(minutes=30):
+            house.th -= 0.9 * DT / 1800                      # půl hodiny otevřená okna
+        if seen["aired"] and t - seen["aired"] == timedelta(minutes=20 if auto else 1):
+            assert house.heat, "po větrání se topení hned zapne"
+    house.step = step
+    old_init = Optimizer.__init__
+
+    def init(self, *a, **k):
+        old_init(self, *a, **k)
+        seen["opt"] = self
+    Optimizer.__init__ = init
+    try:
+        opt, tr, h, _ = run(12, "auto", house)
+    finally:
+        Optimizer.__init__ = old_init
+    msgs = [e["msg"] for e in opt.st["log"]]
+    print("[větrání]", *msgs, sep="\n    ")
+    assert seen["aired"] and any("neplatí, navrhne se znovu" in m for m in msgs)
+    assert any("Změřit odezvu domu znovu" in m and "přerušilo větrání" in m for m in msgs), "u opakování má být důvod"
+    assert len(opt.st["vents"]) == 1 and bool(opt.st["vnote"]) == auto, (opt.st["vents"], opt.st["vnote"])
+    assert not any("teplota vody v pásmu" in m for m in msgs), "kvůli větrání se křivka nezvedá"
+    r, evs = opt.st["resp"], opt.st["dyn"]["events"]
+    assert r["status"] == "done" and datetime.fromisoformat(r["t0"]) > seen["aired"] + timedelta(hours=6), r
+    assert any(e.get("bad") == opt.st["vents"][0] for e in evs), evs
+    # zpětné vyřazení hotového měření: nabídne se znovu; vrácení návrh zase stáhne
+    now = START + timedelta(days=12)
+    ev = next(e for e in evs if opt._resp_event(e))
+    n = dyn.stats(opt.st["dyn"])["n"]
+    opt.dyn_mark(ev["t0"], True, now)
+    assert r["status"] == "untested" and r["again"] == "ask" and dyn.stats(opt.st["dyn"])["n"] == n - 1
+    opt.dyn_mark(ev["t0"], False, now)
+    assert r["status"] == "done" and dyn.stats(opt.st["dyn"])["n"] == n
+    # větrání zadané zpětně a jeho zrušení
+    e = opt.st["exp"]
+    assert e, "po odezvě má běžet zkouška"
+    tags = [f"{e['lever']}_{a}" for a in ("test", "ctrl")]
+    hours = lambda: sum(tr.profile_bucket(x, START, now)["s"] for x in tags) / 3600  # noqa: E731
+    h0 = hours()
+    v0 = list(opt.st["vents"])
+    opt.vent(now, 9)
+    tr.vent = opt.vent_hours(tr)
+    assert h0 - 7 <= hours() < h0 - 4, (h0, hours())
+    opt.unvent(next(v for v in opt.st["vents"] if v not in v0), now)
+    tr.vent = opt.vent_hours(tr)
+    assert hours() == h0
+    # ruční zopakování: v Navrhovat zahodí čekající návrh zkoušky a po schválení se už neptá
+    opt.resp_again(now)
+    assert r["status"] == "untested" and r["again"] == "go"
+    # opakování i ve fázi ladění křivky
+    opt._cancel(now)
+    opt.st["phase"] = "curve"
+    v = h.readings(now)
+    opt._strategy(now, tr, {**v, "heat": True, "summer_active": False}, 3.0)
+    assert opt.st["resp"]["status"] == "running" and opt.st["phase"] == "curve", opt.st["resp"]
+    # jedna chybná hodnota čidla ani pomalé chladnutí větrání není
+    o2 = Optimizer({"mode": "auto"}, TZ)
+    for i in range(600):
+        o2._vent_detect(START + timedelta(minutes=i), {"house": 0.0 if i == 100 else 21.0 if i in (200, 201) else round(22.5 - i / 600, 1)})
+    assert not o2.st["vents"], o2.st["vnote"]
+    json.dumps(opt.to_dict())
+    print("[větrání]", "samo" if auto else "ručně", "OK")
+
+
 def test_baseline_untouched() -> None:
     """Při měření výchozího stavu se nic nezapisuje a ruční změna platí jako nové původní nastavení."""
     def manual(day, opt, house, t):
@@ -459,6 +546,8 @@ def test_report() -> None:
 def main() -> None:
     ok = True
     test_writes()
+    test_vent()
+    test_vent_auto()
     test_baseline_untouched()
     test_report()
     test_an()

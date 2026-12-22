@@ -118,6 +118,7 @@ class Tracker:
         self.pump_t0: datetime | None = None
         self.last: datetime | None = None
         self.profile = "base"
+        self.vent: set[str] = set()          # hodiny ovlivněné větráním (zadává uživatel), do zkoušek topení se nepočítají
         self.totals = {"e": 0.0, "q": 0.0}
         # ohřev akumulační nádrže (AN)
         self.an_on: bool | None = None
@@ -478,4 +479,9 @@ class Tracker:
 
     def profile_bucket(self, tag: str, start: datetime, end: datetime, share: float = 0.9) -> dict:
         """Hodiny, ve kterých byl aspoň z 90 % daný profil (pro srovnání zkouška / bez změny)."""
-        return self.window(start, end, lambda k, b: b["s"] > 0 and b["prof"].get(tag, 0.0) >= share * b["s"])
+        return self.window(start, end, lambda k, b: self.in_profile(tag, k, b, share))
+
+    def in_profile(self, tag: str, key: str, b: dict, share: float = 0.9) -> bool:
+        if key in self.vent and not tag.startswith("dhw_"):      # ohřev TUV větrání neovlivní
+            return False
+        return b["s"] > 0 and b["prof"].get(tag, 0.0) >= share * b["s"]

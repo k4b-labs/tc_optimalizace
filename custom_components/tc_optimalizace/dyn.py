@@ -116,13 +116,20 @@ def clock_offset(d: dict) -> int:
     return int(round(o / 5) * 5)
 
 
+def overlaps(e: dict, start: datetime, end: datetime) -> bool:
+    """Zasahuje období do události odezvy (od zastavení podlahy po návrat na teplotu)?"""
+    if datetime.fromisoformat(e["t0"]) > end:
+        return False
+    return not e.get("on") or start <= datetime.fromisoformat(e["on"]) + timedelta(minutes=e.get("back") or e.get("r1") or 0)
+
+
 def _med(ev: list[dict], k: str) -> float | None:
     v = [e[k] for e in ev if e.get(k) is not None]
     return median(v) if v else None
 
 
 def stats(d: dict) -> dict[str, Any]:
-    ev = d.get("events") or []
+    ev = [e for e in d.get("events") or [] if not e.get("bad")]     # vyřazené (větrání, ručně) se nepočítají
     fell = [e for e in ev if e.get("d1") is not None]        # ohřátí má smysl, jen když dům opravdu vychladl
     lag = d.get("lag") or []
     chk = d.get("outchk") or []

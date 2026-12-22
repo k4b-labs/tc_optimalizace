@@ -48,6 +48,13 @@ DHW_WARM = (12, 15)                     # v nejteplejší části dne se ohřev 
 DHW_WAIT = timedelta(minutes=25)
 RESP_DROP, RESP_MAX, RESP_BACK = 0.2, timedelta(hours=10), timedelta(hours=12)
 RESP_WAIT = timedelta(days=5)
+VENT = timedelta(hours=6)               # tak dlouho po začátku větrání se dům a podlaha vrací do normálu
+VENT_KEEP = timedelta(days=60)
+VENT_WIN = timedelta(minutes=40)        # větrání se pozná podle náhlého poklesu teploty v domě: o VENT_DROP během VENT_WIN,
+VENT_DROP = 0.3                         # při měření odezvy citlivěji: o VENT_DROP_R během VENT_WIN_R
+VENT_WIN_R, VENT_DROP_R = timedelta(minutes=20), 0.2
+VENT_HOLD = timedelta(minutes=3)        # pokles musí chvíli vydržet, jedna chybná hodnota čidla nestačí
+VENT_AGAIN = timedelta(hours=2)         # další větrání se hlásí nejdřív po této době
 SETTLE_H = 3            # hodin po přepnutí větve testu se nehodnotí (setrvačnost)
 SAFE_H = 6              # jak dlouho po zásahu pojistky nic nezkouší
 GUARD_MIN = 30          # minut pod hranicí, než pojistka zasáhne
@@ -117,7 +124,12 @@ def default_state() -> dict[str, Any]:
         "round": {"n": 1, "tried": [], "improved": False}, "best": None, "steps": [], "step_seq": 0, "water_ref": None,
         "dyn": dyn_obs.new_state(),
         # řízená zkouška odezvy domu: stage "wait" / "off" (podlaha stojí) / "on" (ohřívá se zpět)
-        "resp": {"status": "untested", "stage": None, "t0": None, "h0": None, "on": None},
+        "resp": {"status": "untested", "stage": None, "t0": None, "h0": None, "on": None,
+                 # bad = rušeno větráním; again: "go" = zopakovat hned, jak to půjde, "ask" = znovu navrhnout
+                 "bad": False, "again": None, "end": None, "cut": False, "why": None},
+        "vents": [],                        # začátky větrání (zadané uživatelem i rozpoznané)
+        "vnote": {},                        # podle čeho se větrání rozpoznalo samo
+        "vdet": {"s": [], "since": None},   # teploty v domě za poslední chvíli
         # odkládání ohřevu TUV vypínačem (požadovaná teplota se nemění)
         "dhwc": {"arm": None, "prev": None, "hold": None, "owned": False, "resume": None, "fails": 0, "n": 0},
         "cap_min_out": None, "cap_block_date": None, "cap_slow": [], "trips": [], "kept": [], "failed": [], "curve_t": None,
@@ -379,6 +391,138 @@ class Optimizer:
         self._apply(p["kind"], p["data"], now)
         return True
 
+    # ------------------------------------------------------------ větrání a vyřazená měření
+    def vent_now(self, now: datetime) -> bool:
+        return any(timedelta() <= now - datetime.fromisoformat(v) < VENT for v in self.st["vents"])
+
+    def vent_hours(self, tr: Tracker) -> set[str]:
+        n = int(VENT.total_seconds() // 3600)
+        return {tr.hkey(datetime.fromisoformat(v) + timedelta(hours=i)) for v in self.st["vents"] for i in range(n + 1)}
+
+    def _dyn_all(self) -> list[dict]:
+        d = self.st["dyn"]
+        return d["events"] + ([d["cur"]] if d["cur"] else [])
+
+    def _resp_event(self, e: dict) -> bool:
+        """Je to událost z posledního řízeného měření odezvy?"""
+        t0, on = self.st["resp"]["t0"], self.st["resp"]["on"]
+        return bool(t0 and on and e["t0"] <= t0 and (not e.get("on") or t0 <= e["on"]))
+
+    def _resp_repeat(self) -> bool:
+        """Dokončené měření odezvy neplatí: znovu ho navrhnout."""
+        r = self.st["resp"]
+        if r["status"] != "done":
+            return False
+        r.update(status="untested", stage=None, again="ask")
+        return True
+
+    def _resp_unrepeat(self) -> None:
+        r = self.st["resp"]
+        if r["status"] == "untested" and r["again"] == "ask" and not r["cut"]:
+            r.update(status="done", again=None, why=None)
+            if self.st["pending"] and self.st["pending"]["kind"] == "resp":
+                self.st["pending"] = None
+
+    def _vent_detect(self, now: datetime, vals: dict) -> None:
+        """Pozná větrání: dům normálně klesá o 0,1 °C za hodiny, při větrání o několik desetin za desítky minut."""
+        d, h = self.st["vdet"], vals.get("house")
+        if h is None or vals.get("summer_active"):
+            d.update(s=[], since=None)
+            return
+        d["s"] = [x for x in d["s"] if now - datetime.fromisoformat(x[0]) <= VENT_WIN] + [[now.isoformat(), h]]
+        r = self.st["resp"]
+        meas = r["status"] == "running" and r["stage"] in ("off", "on")
+        d1 = dyn_obs.stats(self.st["dyn"])["d1"]
+        hit = None
+        for win, need in ((VENT_WIN, VENT_DROP), *(((VENT_WIN_R, VENT_DROP_R),) if meas else ())):
+            if d1:                                               # dům, který sám chladne rychle, potřebuje větší skok
+                need = max(need, 0.1 + 3 * 0.1 * win.total_seconds() / 60 / d1)
+            s = [x for x in d["s"] if now - datetime.fromisoformat(x[0]) <= win]
+            top = max(x[1] for x in s)
+            if need - 1e-6 <= top - h <= 5:                      # víc než 5 °C je porucha čidla
+                hit = hit or (top - h, [x for x in s if x[1] == top][-1][0])
+        if not hit:
+            d["since"] = None
+            return
+        d["since"] = d["since"] or now.isoformat()
+        if now - datetime.fromisoformat(d["since"]) < VENT_HOLD:
+            return
+        d.update(s=[], since=None)
+        if any(abs(now - datetime.fromisoformat(v)) < VENT_AGAIN for v in self.st["vents"]):
+            return
+        start = datetime.fromisoformat(hit[1])
+        note = f"dům náhle klesl o {hit[0]:.1f} °C za {max(1, (now - start).total_seconds() / 60):.0f} min".replace(".", ",")
+        if d1:
+            note += f", obvykle klesne o 0,1 °C za {dyn_obs._hm(d1)}"
+        self._vent(start, now, note)
+
+    def vent(self, now: datetime, hours: float = 0) -> None:
+        """Uživatel hlásí větrání (začalo před `hours` h)."""
+        self._vent(now - timedelta(hours=max(0.0, min(48.0, hours))), now)
+
+    def _vent(self, start: datetime, now: datetime, note: str | None = None) -> None:
+        """Větrání: ovlivněné hodiny a měření odezvy se nepočítají. note = podle čeho se rozpoznalo samo."""
+        end = start + VENT
+        vid = start.isoformat()
+        self.st["vents"] = sorted([v for v in self.st["vents"] if now - datetime.fromisoformat(v) < VENT_KEEP and v != vid] + [vid])
+        self.st["vnote"] = {v: n for v, n in self.st["vnote"].items() if v in self.st["vents"]}
+        if note:
+            self.st["vnote"][vid] = note
+        self.st["trips"] = [t for t in self.st["trips"] if not start <= datetime.fromisoformat(t) <= end]
+        when = f"{start.astimezone(self.tz):%d. %m. %H:%M}"
+        msg = f"{'Rozpoznáno větrání' if note else 'Větrání'} od {when}{f' ({note})' if note else ''}: {VENT.total_seconds() / 3600:.0f} h se nepočítá do zkoušek topení"
+        repeat = False
+        for e in self._dyn_all():
+            if not e.get("bad") and dyn_obs.overlaps(e, start, end):
+                e["bad"] = vid
+                repeat = repeat or self._resp_event(e)
+        r = self.st["resp"]
+        if r["status"] == "running" and r["stage"] in ("off", "on") and end >= datetime.fromisoformat(r["t0"]):
+            r.update(bad=True, why=f"Minulé měření přerušilo větrání {when}{f' – {note}' if note else ''}. ")
+            msg += "; měření odezvy domu se přeruší a navrhne se znovu"
+        elif repeat and self._resp_repeat():
+            r["why"] = f"Minulé měření ovlivnilo větrání {when}{f' – {note}' if note else ''}. "
+            msg += "; měření odezvy domu se vyřadilo a navrhne se znovu"
+        self.log(now, msg, "experiment")
+
+    def unvent(self, vid: str, now: datetime) -> None:
+        if vid not in self.st["vents"]:
+            return
+        self.st["vents"].remove(vid)
+        self.st["vnote"].pop(vid, None)
+        for e in self._dyn_all():
+            if e.get("bad") == vid:
+                e["bad"] = next((v for v in self.st["vents"] if dyn_obs.overlaps(
+                    e, datetime.fromisoformat(v), datetime.fromisoformat(v) + VENT)), None)
+                if not e["bad"] and self._resp_event(e):
+                    self._resp_unrepeat()
+        self.log(now, f"Větrání od {datetime.fromisoformat(vid).astimezone(self.tz):%d. %m. %H:%M} zrušeno, měření zase platí", "experiment")
+
+    def dyn_mark(self, t0: str, bad: bool, now: datetime) -> None:
+        """Ruční vyřazení nebo vrácení jednoho měření odezvy."""
+        for e in self.st["dyn"]["events"]:
+            if e["t0"] != t0 or bool(e.get("bad")) == bad:
+                continue
+            e["bad"] = "user" if bad else None
+            msg = f"Měření odezvy domu z {datetime.fromisoformat(t0).astimezone(self.tz):%d. %m. %H:%M} " + ("vyřazeno" if bad else "zase platí")
+            if self._resp_event(e):
+                if not bad:
+                    self._resp_unrepeat()
+                elif self._resp_repeat():
+                    self.st["resp"]["why"] = "Minulé měření jste vyřadili. "
+                    msg += ", navrhne se znovu"
+            self.log(now, msg, "experiment")
+
+    def resp_again(self, now: datetime) -> None:
+        """Uživatel chce měření odezvy zopakovat (schválení už nepotřebuje)."""
+        r, p = self.st["resp"], self.st["pending"]
+        if r["status"] == "running" or not self.st["enabled"] or not self.control() or self.st["phase"] == "baseline":
+            return
+        r.update(status="untested", stage=None, again="go")
+        if p and p["kind"] in ("resp", "start_exp"):             # zkouška se navrhne znovu po měření
+            self.st["pending"] = None
+        self.log(now, "Měření odezvy domu se zopakuje, jakmile to půjde" + (" (po skončení zkoušky)" if self.st["exp"] else ""), "experiment")
+
     def reject(self, now: datetime) -> bool:
         p = self.st["pending"]
         if not p:
@@ -389,7 +533,7 @@ class Optimizer:
             self._tried(p["data"]["lever"], p["data"].get("value", 1))
             self._settle_lever(p["data"]["lever"], "skipped")
         elif p["kind"] == "resp":
-            self.st["resp"]["status"] = "skipped"
+            self.st["resp"].update(status="skipped", again=None)
         elif p["kind"] == "accept_lever":
             self._settle_lever(p["data"]["lever"], "rejected")
             self._step_used(False, "zamítnuto")
@@ -504,7 +648,7 @@ class Optimizer:
             self._step_open(now, "lever", name, lever)
             self.log(now, f"Změna č. {self.st['step_seq']} – začíná zkouška: {name} (střídají se dny se změnou a bez ní)", "experiment")
         elif kind == "resp":
-            self.st["resp"].update(status="running", stage="wait", t0=now.isoformat())
+            self.st["resp"].update(status="running", stage="wait", t0=now.isoformat(), on=None, end=None, bad=False, cut=False, again=None, why=None)
             self.log(now, "Začíná měření odezvy domu: až se podlaha zastaví, nechá se stát, dokud dům neklesne o 0,2 °C", "experiment")
         elif kind == "accept_lever":
             lev = self.st["levers"][data["lever"]]
@@ -548,6 +692,9 @@ class Optimizer:
     # ------------------------------------------------------------ hlavní krok
     def tick(self, now: datetime, tr: Tracker, vals: dict) -> dict | None:
         """Vyhodnotí stav a vrátí požadované hodnoty ovládaných entit (nebo None = nic neměnit)."""
+        if self.st["enabled"]:
+            self._vent_detect(now, vals)
+        tr.vent = self.vent_hours(tr)
         if not self.st["enabled"]:
             self.status_text = "Optimalizace je vypnutá"
             return self._disabled(vals)
@@ -713,7 +860,8 @@ class Optimizer:
             return
         self.st["safe_until"] = (now + timedelta(hours=SAFE_H)).isoformat()
         msg = f"Pojistka: {why} → {SAFE_H} h bez zkoušek"
-        if raise_curve:
+        aired = self.vent_now(now)              # vychladlo větráním, za to nastavení nemůže
+        if raise_curve and not aired:
             b = self.st["curve"].get(band_of(out24))
             if b and b["base"] < self.c(CONF_KOR_MAX) and b.get("guard", 0) < 2:
                 b["guard"] = b.get("guard", 0) + 1
@@ -723,8 +871,11 @@ class Optimizer:
                 msg += f", teplota vody v pásmu {band_of(out24)} +1 °C"
                 if self._step_running("water"):
                     self._step_close(now, None, "dům nedržel teplotu, vráceno", used=False)
+        if aired:
+            msg += " (větralo se, nastavení se proto nemění)"
         self.log(now, msg, "safety")
-        self._back_off(now)
+        if not aired:
+            self._back_off(now)
 
     def _back_off(self, now: datetime) -> None:
         """Dům dvakrát za týden nedržel teplotu → skončit zkoušku topení, jinak ubrat naposledy přijatou úpravu topení."""
@@ -897,7 +1048,7 @@ class Optimizer:
         for k in tr.hour_keys(start, now):
             b = tr.hours[k]
             for a, days in arms.items():
-                if b["s"] > 0 and b["prof"].get(f"{lever}_{a}", 0.0) >= 0.9 * b["s"]:
+                if tr.in_profile(f"{lever}_{a}", k, b):
                     days[k[:10]] = merge(days.get(k[:10], new_bucket()), b)
         full = [[b for _, b in sorted(days.items()) if b["s"] >= 6 * 3600] for days in arms.values()]
         return score.uncertainty(list(zip(*full)), lever)
@@ -956,14 +1107,7 @@ class Optimizer:
                     self._propose(now, "accept_lever", f"Používat trvale: {lever_label(k, lev['trial'] or 0, vals.get('dhw_set'))}",
                                   f"Výsledek zkoušky: {(lev['result'] or {}).get('reason', '')}.", {"lever": k, "set": vals.get("dhw_set")})
                     return
-            rs = self.st["resp"]
-            if rs["status"] == "running":
-                return
-            if (rs["status"] == "untested" and vals.get("heat") and not vals.get("summer_active")
-                    and out24 is not None and -5 <= out24 <= 12):
-                self._propose(now, "resp", "Změřit odezvu domu",
-                              "Jednou se nechá podlaha stát, dokud dům neklesne o 0,2 °C (nejdéle 10 h), pak se topení zase zapne. "
-                              "Tím se zjistí, za jak dlouho dům začne chladnout a za jak dlouho se znovu ohřeje.", {})
+            if self._resp_plan(now, vals, out24):
                 return
             c = self._candidate(now, vals)
             if c:
@@ -984,6 +1128,8 @@ class Optimizer:
             self._evaluate_exp(now, tr, vals)
             return
         if ph == "curve":
+            if (self.st["resp"]["again"] or self.st["resp"]["status"] == "running") and self._resp_plan(now, vals, out24):
+                return
             lev = self.st["levers"]["cap"]
             if lev["status"] == "waiting" and out24 is not None and out24 >= self.cap_min_out() + 1:
                 self._propose(now, "start_exp", f"Vyzkoušet: {LEVERS['cap']}",
@@ -991,6 +1137,26 @@ class Optimizer:
                 if self.st["exp"] or self.st["pending"]:
                     return
             self._curve(now, tr, vals, out24)
+
+    def _resp_plan(self, now: datetime, vals: dict, out24: float | None) -> bool:
+        """Navrhne nebo spustí měření odezvy domu. True = měří se nebo čeká návrh, nic dalšího nezačínat."""
+        r = self.st["resp"]
+        if r["status"] == "running":
+            return True
+        if (r["status"] != "untested" or not vals.get("heat") or vals.get("summer_active") or out24 is None
+                or not -5 <= out24 <= 12):
+            return False
+        if self.vent_now(now):                                   # nejdřív ať se dům po větrání srovná
+            return True
+        if r["again"] == "go":
+            if not self.st["pending"]:
+                self._apply("resp", {}, now)
+            return True
+        self._propose(now, "resp", "Změřit odezvu domu" + (" znovu" if r["again"] else ""),
+                      (r["why"] or "") +
+                      "Jednou se nechá podlaha stát, dokud dům neklesne o 0,2 °C (nejdéle 10 h), pak se topení zase zapne. "
+                      "Tím se zjistí, za jak dlouho dům začne chladnout a za jak dlouho se znovu ohřeje. Během měření pokud možno nevětrejte.", {})
+        return True
 
     def _baseline_days(self, now: datetime, tr: Tracker) -> int:
         start = self.ldate(datetime.fromisoformat(self.st["baseline_start"]))
@@ -1091,7 +1257,8 @@ class Optimizer:
             return
         if now - since < period:
             return
-        w = summarize(tr.window(since + timedelta(hours=24), now))
+        w = summarize(tr.window(since + timedelta(hours=24), now,
+                                lambda k, b: k not in tr.vent and not b["prof"].get("resp")))
         if w["hours"] < 36 or w["dev_mean"] is None:
             return
         dev, below, duty = w["dev_mean"], w["below_frac"], w["pump_duty"] or 0
@@ -1412,7 +1579,7 @@ class Optimizer:
         p = self.st["pump"]
         since = now - datetime.fromisoformat(r["t0"])
         if r["stage"] == "off":
-            if (h is None or sp is None or self.safe(now) or h <= min(r["h0"] - RESP_DROP, sp) + 1e-6
+            if (r["bad"] or h is None or sp is None or self.safe(now) or h <= min(r["h0"] - RESP_DROP, sp) + 1e-6
                     or h <= sp - 0.3 + 1e-6 or since >= RESP_MAX):
                 r.update(stage="on", on=now.isoformat())
                 return True
@@ -1422,16 +1589,20 @@ class Optimizer:
                 return True
             p["owned"] = False
             if (h is not None and sp is not None and h >= sp) or now - datetime.fromisoformat(r["on"]) >= RESP_BACK:
-                r.update(status="done", stage=None)
-                self.log(now, "Měření odezvy domu skončilo", "experiment")
+                if r["bad"]:
+                    r.update(status="untested", stage=None, bad=False, cut=True, again="ask")
+                    self.log(now, "Přerušené měření odezvy domu neplatí, navrhne se znovu", "experiment")
+                else:
+                    r.update(status="done", stage=None, again=None, end=now.isoformat())
+                    self.log(now, "Měření odezvy domu skončilo", "experiment")
             return None
         # čeká se, až se podlaha sama zastaví a dům má požadovanou teplotu
-        if heat and not vals.get("pump") and h is not None and sp is not None and h >= sp and not self.safe(now):
+        if heat and not vals.get("pump") and h is not None and sp is not None and h >= sp and not self.safe(now) and not self.vent_now(now):
             r.update(stage="off", t0=now.isoformat(), h0=h)
             p.update(owned=True, pause=None, resume=None)
             return False
         if since > RESP_WAIT:
-            r.update(status="skipped", stage=None)
+            r.update(status="skipped", stage=None, again=None)
         return None
 
     # ------------------------------------------------------------ méně časté ohřevy TUV

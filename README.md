@@ -81,8 +81,22 @@ HACS offers new releases. After updating, restart Home Assistant and reload the 
 2. **Baseline, 4 full days by default.** The integration only measures. Every later change is compared with this.
 3. **Switch to Suggest or Automatic** when you want it to start looking for a better setting. In Measure only it never starts a test.
 4. **House response.** Once, the floor is left standing until the house drops by 0.2 °C (10 h at most). This shows how long your house
-   takes to cool down and warm up, and waiting times adapt to it.
+   takes to cool down and warm up, and waiting times adapt to it. Avoid airing the house during it. If you did, see [Airing](#airing-the-house).
 5. **Tests**, one at a time. Each takes several days, so finding the best setting takes weeks, not hours.
+
+## Airing the house
+
+A house normally cools by 0.1 °C over hours, so the integration recognizes airing by a sudden drop: 0.3 °C within 40 minutes, or
+0.2 °C within 20 minutes during a house response measurement. A house that cools down quickly by itself needs a bigger drop.
+If it missed an airing that cooled the house down, tap **Větralo se…** in the panel and pick when it started, up to 24 hours back.
+
+- The next 6 hours are left out of the heating tests and the water temperature tuning.
+- A house response measurement from that time is discarded. A running one is interrupted and the heating goes back on.
+  It is then suggested again with the reason and waits for your approval (in Automatic it repeats by itself).
+- If the house gets too cold during those hours, the safeguard still stops the tests, but it does not raise the water temperature.
+
+An entry can be cancelled. In the **house response** table you can also discard a single measurement (**Vyřadit**), put it back (**Vrátit**)
+or measure again (**Změřit odezvu znovu**).
 
 ## Modes
 
@@ -185,7 +199,7 @@ The **TČ Optimalizace** panel is in the sidebar:
 - **Before and after** – the baseline against the optimized operation, with charts, uncertainty and export to PDF or CSV (see below).
 - **House response, night mode, backups, log** – what the integration found out and did.
 
-Click a legend item, a value or a table row to highlight it in the chart; click again to cancel. Tap or hover over a chart to see the numbers.
+Click a legend item, a value or a table row to highlight it in the chart; click again or anywhere else to cancel. Tap or hover over a chart to see the numbers.
 
 ## Before and after
 
@@ -403,8 +417,21 @@ Nové verze nabídne HACS. Po aktualizaci restartujte Home Assistant a obnovte s
 2. **Výchozí stav, standardně 4 celé dny.** Integrace jen měří. S tímto stavem se pak porovnává každá změna.
 3. **Přepněte na Navrhovat nebo Automaticky**, až budete chtít hledat lepší nastavení. V režimu Jen měřit žádná zkouška nezačne.
 4. **Odezva domu.** Podlaha se jednou nechá stát, dokud dům neklesne o 0,2 °C (nejdéle 10 h). Tím se zjistí, jak rychle váš dům
-   chladne a ohřívá se, a podle toho se upraví čekání mezi změnami.
+   chladne a ohřívá se, a podle toho se upraví čekání mezi změnami. Během měření pokud možno nevětrejte. Když se větralo, viz [Větrání](#větrání).
 5. **Zkoušky**, vždy jen jedna. Každá trvá několik dní, takže najít nejlepší nastavení trvá týdny, ne hodiny.
+
+## Větrání
+
+Dům normálně klesne o 0,1 °C za hodiny, takže větrání integrace pozná podle náhlého poklesu: o 0,3 °C během 40 minut, při měření
+odezvy domu už o 0,2 °C během 20 minut. Dům, který sám chladne rychle, potřebuje větší skok.
+Když větrání, které dům ochladilo, nepozná, klepněte v panelu na **Větralo se…** a vyberte, kdy začalo, až 24 hodin zpětně.
+
+- Dalších 6 hodin se nepočítá do zkoušek topení ani do ladění teploty vody.
+- Měření odezvy domu z té doby se vyřadí. Rozdělané se přeruší a topení se hned zapne.
+  Pak se navrhne znovu i s důvodem a čeká na schválení (v režimu Automaticky se zopakuje samo).
+- Když dům v té době moc vychladne, pojistka zkoušky přeruší, ale teplotu vody kvůli tomu nezvedne.
+
+Zadané větrání jde zrušit. V tabulce **Odezva domu** jde také jednotlivé měření vyřadit, vrátit nebo spustit znovu (**Změřit odezvu znovu**).
 
 ## Režimy
 
@@ -501,7 +528,7 @@ Hlavní vypínač TČ a nouzový provoz integrace neovládá.
 - **Porovnání a historie změn** – výchozí stav vedle posledních tří změn a všechny dosavadní změny.
 - **Odezva domu, noční režim, zálohy, záznam** – co integrace zjistila a udělala.
 
-Kliknutí na popisek, hodnotu nebo řádek tabulky ji zvýrazní v grafu, dalším kliknutím se zvýraznění zruší. Klepnutí na graf nebo najetí myší ukáže čísla.
+Kliknutí na popisek, hodnotu nebo řádek tabulky ji zvýrazní v grafu, dalším kliknutím nebo kliknutím kamkoli vedle se zvýraznění zruší. Klepnutí na graf nebo najetí myší ukáže čísla.
 
 ## Před a po
 

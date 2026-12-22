@@ -53,9 +53,12 @@ def ws_data(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg
 
 @websocket_api.websocket_command({
     vol.Required("type"): f"{DOMAIN}/action",
-    vol.Required("action"): vol.In(["approve", "reject", "restore", "mode", "enable", "disable", "backup", "restore_backup", "delete_backup"]),
+    vol.Required("action"): vol.In(["approve", "reject", "restore", "mode", "enable", "disable", "backup", "restore_backup", "delete_backup",
+                                     "vent", "unvent", "dyn_bad", "dyn_ok", "resp_again"]),
     vol.Optional("mode"): vol.In(MODES),
     vol.Optional("backup_id"): int,
+    vol.Optional("hours"): vol.All(vol.Coerce(float), vol.Range(min=0, max=48)),
+    vol.Optional("t"): vol.All(str, vol.Length(max=40)),
     vol.Optional("name"): vol.All(str, vol.Length(max=80)),
 })
 @websocket_api.require_admin
@@ -82,6 +85,14 @@ def ws_action(hass: HomeAssistant, connection: websocket_api.ActiveConnection, m
         rt.restore_backup(msg["backup_id"])
     elif a == "delete_backup" and "backup_id" in msg:
         rt.delete_backup(msg["backup_id"])
+    elif a == "vent":
+        rt.vent(msg.get("hours", 0))
+    elif a == "unvent" and "t" in msg:
+        rt.unvent(msg["t"])
+    elif a in ("dyn_bad", "dyn_ok") and "t" in msg:
+        rt.dyn_mark(msg["t"], a == "dyn_bad")
+    elif a == "resp_again":
+        rt.resp_again()
     connection.send_result(msg["id"], rt.panel_data())
 
 

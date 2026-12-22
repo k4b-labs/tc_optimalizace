@@ -194,6 +194,12 @@ async def main() -> None:
     await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.tc_optimalizace_zapnuto"}, blocking=True) if False else await act(action="enable")
     assert hass.states.get("switch.tc_optimalizace_zapnuto").state == "on"
     assert d["backups"] and d["backups"][-1]["auto"], "před optimalizací má vzniknout automatická záloha"
+    d = await act(action="vent", hours=2)
+    assert len(d["vents"]) == 1, d["vents"]
+    d = await act(action="unvent", t=d["vents"][0]["t"])
+    assert d["vents"] == [] and "status" in d["resp"], d["resp"]
+    await act(action="dyn_bad", t="nic")
+    await act(action="resp_again")
     d = await act(action="backup", name="Moje")
     bk = d["backups"][0]
     assert bk["name"] == "Moje" and bk["items"]["number.tc_ekv_voda_horni"]["v"] == 39.0, bk

@@ -115,6 +115,7 @@ const CONFIRM = {
   disable: ["Vypnout optimalizaci? Přestane měřit, vyhodnocovat i cokoli měnit. Rozdělaná zkouška se zruší, nastavení v TČ jinak zůstane.", "Vypnout"],
   delete_backup: ["Smazat tuto zálohu? Nejde to vrátit.", "Smazat"],
   restore_backup: ["Obnovit nastavení z této zálohy? Všechny hodnoty včetně požadované teploty TUV se postupně zapíšou do TČ (může to trvat několik minut) a optimalizace přejde na Jen měřit. Současné nastavení se předtím samo zálohuje.", "Obnovit"],
+  resp_again: ["Změřit odezvu domu znovu? Podlaha se nechá stát, dokud dům neklesne o 0,2 °C (nejdéle 10 h). Začne to, jakmile to půjde; rozdělaná zkouška se nejdřív dokončí.", "Změřit znovu"],
   restore: ["Vrátit původní nastavení TČ a přepnout na režim Jen měřit?", "Obnovit"],
 };
 
@@ -412,11 +413,7 @@ class TcOptimalizacePanel extends HTMLElement {
       const menu = root.getElementById("menu");
       if (menu && !e.target.closest?.("#more")) menu.hidden = true;
       const t = trigger(e.target);
-      if (!t) {                                    // klepnutí do grafu zruší zvýraznění
-        const g = e.target.closest?.("svg.chart");
-        if (g) { delete this._pin[g.closest(".card").id]; this._mark(); }
-        return;
-      }
+      if (!t) { this._unpin(); return; }           // klepnutí kamkoli vedle zruší zvýraznění
       const id = cardOf(t), hl = t.dataset.hl;
       if (!t.dataset.in && this._pin[id] === hl) { delete this._pin[id]; this._hover = null; } else this._pin[id] = hl;
       this._mark();
@@ -426,6 +423,12 @@ class TcOptimalizacePanel extends HTMLElement {
       if (e.key === "Escape" && root.getElementById("menu")) root.getElementById("menu").hidden = true;
       if ((e.key === "Enter" || e.key === " ") && e.target.getAttribute?.("role") === "button") { e.preventDefault(); e.target.click(); }
     });
+  }
+  _unpin() {
+    if (!Object.keys(this._pin).length && !this._hover) return;
+    this._pin = {};
+    this._hover = null;
+    this._mark();
   }
   _goto(id) { this.shadowRoot.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" }); }
   _mark() {
@@ -466,9 +469,12 @@ class TcOptimalizacePanel extends HTMLElement {
     });
     this._ro.observe(this);
     this._timer = setInterval(() => this._load(), 60000);
+    // u karty v dashboardu i klepnutí mimo ni
+    this._outside = (e) => { if (!e.composedPath().includes(this)) { this._tip(null); this._unpin(); } };
+    document.addEventListener("click", this._outside);
     if (this._hass) this._load();
   }
-  disconnectedCallback() { clearInterval(this._timer); this._ro?.disconnect(); }
+  disconnectedCallback() { clearInterval(this._timer); document.removeEventListener("click", this._outside); this._ro?.disconnect(); }
   // nepřerušit dotaz, psaní a otevřenou nabídku
   _busy() {
     const m = this.shadowRoot.getElementById("menu");
@@ -600,6 +606,7 @@ class TcOptimalizacePanel extends HTMLElement {
       svg.chart .cap{font-size:12px;opacity:.65}
       .m{transition:opacity .15s} svg.dim .m{opacity:.15} svg.dim .m.lit{opacity:1}
       .x{visibility:hidden} .x.lit{visibility:visible}
+      tr.off td:not(:nth-child(2)){opacity:.55}
       .hit{fill:var(--primary-text-color);fill-opacity:0} .hit.cur{fill-opacity:.12} .hit[data-hl]{cursor:pointer}
       tr[data-hl],.log [data-hl]{cursor:pointer} tr.lit td{background:var(--secondary-background-color)}
       #tip{position:absolute;z-index:6;pointer-events:none;white-space:pre-line;max-width:260px;font-size:13px;line-height:1.45;padding:8px 10px;border-radius:8px;background:var(--card-background-color);color:var(--primary-text-color);border:1px solid var(--divider-color);box-shadow:0 2px 10px rgba(0,0,0,.35)}
@@ -655,7 +662,7 @@ class TcOptimalizacePanel extends HTMLElement {
       else this._goto(a);
     }));
     this.shadowRoot.querySelectorAll("[data-act]").forEach((b) =>
-      b.addEventListener("click", () => this._act(b.dataset.act, { ...(b.dataset.mode ? { mode: b.dataset.mode } : {}), ...(b.dataset.id ? { backup_id: Number(b.dataset.id) } : {}) })));
+      b.addEventListener("click", () => this._act(b.dataset.act, { ...(b.dataset.mode ? { mode: b.dataset.mode } : {}), ...(b.dataset.id ? { backup_id: Number(b.dataset.id) } : {}), ...(b.dataset.hours ? { hours: Number(b.dataset.hours) } : {}), ...(b.dataset.t ? { t: b.dataset.t } : {}) })));
     this.shadowRoot.getElementById("bname")?.addEventListener("input", (e) => { this._bname = e.target.value; });
     this.shadowRoot.querySelectorAll("[data-open]").forEach((b) =>
       b.addEventListener("click", () => {
@@ -692,7 +699,8 @@ class TcOptimalizacePanel extends HTMLElement {
       ${pend}
       <div class="modes" ${on ? "" : 'style="opacity:.5"'}>${modes}</div>
       <div class="muted" style="margin-bottom:10px">Jen měřit = nic nemění · Navrhovat = změny čekají na schválení · Automaticky = provádí sama. Pojistky (návrat k teplejší vodě, vypnutí omezení) fungují v obou režimech, které mění nastavení.</div>
-      <div class="modes"><button data-goto="backups">Obnovit nastavení…</button><button ${admin ? "" : "disabled"} data-act="backup">Vytvořit zálohu nastavení</button></div>
+      <div class="modes"><button data-goto="backups">Obnovit nastavení…</button><button ${admin ? "" : "disabled"} data-act="backup">Vytvořit zálohu nastavení</button><button data-open="vent" aria-expanded="${this._open.has("vent")}">${this._open.has("vent") ? "▾" : "▸"} Větralo se…</button></div>
+      ${this._open.has("vent") ? this._vent(d, admin) : ""}
       ${safe}<span class="chip">Venku teď ${fmt(v.out)} °C, průměr 24 h ${fmt(d.out24)} °C (pásmo ${esc(d.band)})</span>
       <span class="chip">Korekce teď: ${fmt(v.korekce, 0)} °C</span>
       <span class="chip">Noční režim (omezení výkonu): ${v.night ? "zapnut" : "vypnut"}</span>
@@ -709,6 +717,16 @@ class TcOptimalizacePanel extends HTMLElement {
         <li>Po změně, která pomohla, se zkusí další stupeň. Když se v kole něco zlepšilo, začne další kolo, protože se úpravy navzájem ovlivňují. Kolo bez zlepšení znamená nejlepší nalezené nastavení.</li>
         <li>Když dům s přijatou změnou dvakrát za týden nedrží teplotu, změna se sama vrátí a znovu se zkusí až při dalším prověření.</li>
         <li>Teplota vody se snižuje po 1 °C zvlášť pro každé pásmo venkovní teploty, dokud dům drží teplotu. Z toho se nastaví všechny čtyři body ekvitermní křivky.</li></ul>` : ""}</div></div>`;
+  }
+
+  // větrání: zadá se, kdy začalo; ovlivněné hodiny a měření odezvy se pak nepočítají
+  _vent(d, admin) {
+    const off = admin ? "" : "disabled";
+    const btn = [0, 1, 2, 3, 4, 6, 8, 12, 24].map((h) => `<button ${off} data-act="vent" data-hours="${h}">${h ? `Před ${h} h` : "Právě teď"}</button>`).join("");
+    const list = (d.vents || []).map((v) => `<div style="margin-top:6px">${v.note ? "Rozpoznané větrání" : "Větrání"} od ${tm(v.t)} <button ${off} data-act="unvent" data-t="${esc(v.t)}">Zrušit</button>${v.note ? `<span class="sub">${esc(v.note)}</span>` : ""}</div>`).join("");
+    return `<div class="set" style="border-color:${C.house};margin-bottom:12px"><h3>Kdy se začalo větrat?</h3>
+      <div class="muted" style="margin-bottom:6px">Náhlý pokles teploty v domě integrace pozná sama. Ručně zadejte jen větrání, které dům ochladilo a v seznamu dole chybí. Dalších 6 hodin se nepočítá do zkoušek topení ani do ladění teploty vody. Měření odezvy domu z té doby se vyřadí a navrhne znovu.</div>
+      <div class="modes">${btn}</div>${list}</div>`;
   }
 
   // průběh měření: u výchozího stavu jeden dílek = jeden den, jinak souvislý pruh s procenty
@@ -1037,10 +1055,14 @@ class TcOptimalizacePanel extends HTMLElement {
   _dyn(d) {
     const items = (d.dyn_findings || []).map((f) => `<li>${esc(f)}</li>`).join("");
     const m = (v) => (v == null ? "—" : v < 90 ? fmt(v, 0, "min") : fmt(v / 60, 1, "h"));
-    const ev = (d.dyn_events || []).map((e) => `<tr><td>${tm(e.t0)}</td><td>${fmt(e.out, 1)} °C</td><td>${m((new Date(e.on) - new Date(e.t0)) / 60e3)}</td><td>${m(e.d1)}</td><td>${m(e.d2)}</td><td>${m(e.r1)}</td><td>${m(e.back)}</td></tr>`).join("");
+    const admin = this._hass?.user?.is_admin ? "" : "disabled", r = d.resp || {};
+    const again = r.status === "running" ? "" : r.again === "go" ? '<div class="muted" style="margin-top:8px">Měření se zopakuje, jakmile to půjde.</div>'
+      : d.phase === "baseline" ? "" : d.mode === "measure" || d.enabled === false ? '<div class="muted" style="margin-top:8px">Měření odezvy jde zopakovat v režimu Navrhovat nebo Automaticky.</div>'
+      : `<div class="modes" style="margin-top:8px"><button ${admin} data-act="resp_again">Změřit odezvu znovu</button></div>`;
+    const ev = (d.dyn_events || []).map((e) => `<tr${e.bad ? ' class="off"' : ""}><td>${tm(e.t0)}${e.resp ? '<span class="sub">řízené měření</span>' : ""}${e.bad ? `<span class="sub">nepočítá se (${e.bad === "user" ? "vyřazeno" : "větrání"})</span>` : ""}</td><td><button ${admin} data-act="${e.bad ? "dyn_ok" : "dyn_bad"}" data-t="${esc(e.t0)}">${e.bad ? "Vrátit" : "Vyřadit"}</button></td><td>${fmt(e.out, 1)} °C</td><td>${m((new Date(e.on) - new Date(e.t0)) / 60e3)}</td><td>${m(e.d1)}</td><td>${m(e.d2)}</td><td>${m(e.r1)}</td><td>${m(e.back)}</td></tr>`).join("");
     const by = (d.by_out || []).map((b) => `<tr><td>${b.from} až ${b.to} °C</td><td>${fmt(b.hours, 0)} h</td><td>${fmt(b.an, 0)}×</td><td>${b.an_run ? fmt(b.an_run, 1, "min") : "—"}</td><td>${fmt(b.target, 1)} °C</td><td>${fmt(b.e_h, 1)} kWh</td><td>${fmt(b.cop, 2)}</td></tr>`).join("");
     return `<div class="card wide"><h2>${dot(C.house)}Odezva domu a vliv venkovní teploty</h2><ul class="f">${items}</ul>
-      ${ev ? `<div class="scroll"><table><tr><th>Podlaha stála od</th><th>Venku</th><th>Jak dlouho</th><th>Pokles o 0,1 °C</th><th>Pokles o 0,2 °C</th><th>Po zapnutí stoupá za</th><th>Zpět na teplotě za</th></tr>${ev}</table></div>` : ""}
+      ${ev ? `<div class="scroll"><table><tr><th>Podlaha stála od</th><th></th><th>Venku</th><th>Jak dlouho</th><th>Pokles o 0,1 °C</th><th>Pokles o 0,2 °C</th><th>Po zapnutí stoupá za</th><th>Zpět na teplotě za</th></tr>${ev}</table></div>` : ""}${again}
       ${by ? `<h3 style="font-size:14px;font-weight:500;margin:16px 0 4px">${dot(C.an)}Topení podle aktuální venkovní teploty (21 dní, přepočteno na den)</h3><div class="scroll"><table><tr><th>Venku</th><th>Naměřeno</th><th>Ohřevy AN</th><th>Délka ohřevu</th><th>Vypočtená voda</th><th>Spotřeba topení</th><th>COP</th></tr>${by}</table></div>` : ""}</div>`;
   }
 

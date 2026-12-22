@@ -62,6 +62,10 @@ for h, eid, a, b, key, ok in ((30, "number.tc_ekv_voda_horni", 39.0, 38.0, "w_hi
     rec.update(ok=ok, err="Časový limit" if ok is False else "")
 for h, eid, a, b, by in ((26, "number.tc_ekv_voda_spodni", 26.0, 25.0, "plc"), (1, "number.tc_ekv_korekce", 2.0, 1.0, "ha")):
     opt.note_manual(now - timedelta(hours=h), {"eid": eid, "name": NAMES[eid][0], "unit": NAMES[eid][1], "from": a, "to": b, "by": by})
+opt.vent(now, 30)
+opt._vent(now - timedelta(hours=5), now, "dům náhle klesl o 0,4 °C za 25 min, obvykle klesne o 0,1 °C za 6,5 h")
+if len(opt.st["dyn"]["events"]) > 2:
+    opt.st["dyn"]["events"][-2]["bad"] = "user"
 vals = house.readings(dt_util.utcnow())
 rt.values = lambda: vals
 rt.snap = rt.snapshot(dt_util.utcnow(), vals)
