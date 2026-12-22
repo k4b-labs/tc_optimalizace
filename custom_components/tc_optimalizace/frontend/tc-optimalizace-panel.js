@@ -4,7 +4,7 @@ const DOMAIN = "tc_optimalizace";
 const NARROW = 600;      // užší panel má menší okraje
 
 const fmt = (v, d = 1, unit = "") =>
-  v === null || v === undefined || Number.isNaN(v) ? "—" : `${Number(v).toLocaleString("cs-CZ", { minimumFractionDigits: d, maximumFractionDigits: d })}${unit ? " " + unit : ""}`;
+  v === null || v === undefined || Number.isNaN(v) ? "—" : `${(Number(Number(v).toFixed(d)) || 0).toLocaleString("cs-CZ", { minimumFractionDigits: d, maximumFractionDigits: d })}${unit ? " " + unit : ""}`;
 const pct = (v, d = 0) => (v === null || v === undefined ? "—" : fmt(v * 100, d, "%"));
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const tm = (iso) => (iso ? new Date(iso).toLocaleString("cs-CZ", { day: "numeric", month: "numeric", hour: "2-digit", minute: "2-digit" }) : "");
@@ -25,6 +25,8 @@ const dot = (c) => `<i class="dot" style="background:${c}"></i>`;
 const leg = (hl, c, name) => `<button class="leg" data-hl="${hl}">${c ? dot(c) : ""}${name}</button>`;
 const kpi = (v, l, hl, into) => `<div class="kpi" ${hl ? `data-hl="${hl}"${into ? ` data-in="${into}"` : ""} role="button" tabindex="0"` : ""}><div class="v">${v}</div><div class="l">${l}${hl && into ? ' <span class="go">v grafu ›</span>' : ""}</div></div>`;
 const kset = (name, c, items) => `<div class="set" style="border-color:${c}"><h3>${name}</h3><div class="kpis">${items.join("")}</div></div>`;
+// mezera, na které se nesmí zalomit: mezi číslem a jednotkou, uvnitř data
+const NOBR = /(\d) (?=(?:°C|%|kWh|kW|min|h)(?![a-zá-ž]))|(\d\.) (?=\d)/gi;
 const hm = (t) => new Date(t).toLocaleTimeString("cs-CZ", { hour: "2-digit", minute: "2-digit" });
 const dayKey = (t) => new Date(t).toLocaleDateString("sv-SE");
 // dělení osy na kulaté hodnoty
@@ -388,6 +390,37 @@ class TcOptimalizacePanel extends HTMLElement {
     return Math.max(240, w - (w < NARROW ? 2 * 8 + 2 * 12 : 2 * 16 + 2 * 16) - 2);
   }
 
+  get _phone() { return !!this.clientWidth && this.clientWidth < NARROW; }
+  // tabulka ohřevů: na telefonu den jako nadpis, v řádku jen čas a jednotky v záhlaví
+  // cols: [záhlaví, záhlaví na telefonu, hodnota(e, telefon)]
+  _eventTable(list, hl, cols) {
+    const p = this._phone;
+    let day = "";
+    const rows = list.map((e) => {
+      const k = dayKey(e.t0), id = hl(e);
+      const head = p && k !== day ? `<tr class="day"><td colspan="${cols.length + 1}">${new Date(e.t0).toLocaleDateString("cs-CZ", { weekday: "long", day: "numeric", month: "numeric" })}</td></tr>` : "";
+      day = k;
+      return `${head}<tr data-hl="${id}" data-s="${id}"><td>${p ? hm(e.t0) : tm(e.t0)}</td>${cols.map((c) => `<td>${c[2](e, p)}</td>`).join("")}</tr>`;
+    }).join("");
+    return `<div class="scroll"><table class="${p ? "tight" : ""}"><tr><th>Začátek</th>${cols.map((c) => `<th>${p ? c[1] : c[0]}</th>`).join("")}</tr>${rows}</table></div>`;
+  }
+  // po vykreslení: hodnoty se nelámou a široké tabulky (.stk) se na telefonu změní na bloky „popis – hodnota“
+  _tidy() {
+    const w = document.createTreeWalker(this.shadowRoot, NodeFilter.SHOW_TEXT);
+    for (let n = w.nextNode(); n; n = w.nextNode()) {
+      if (n.parentNode.localName === "style") continue;
+      const t = n.data.replace(NOBR, "$1$2\u00a0");
+      if (t !== n.data) n.data = t;
+    }
+    if (!this._phone) return;
+    this.shadowRoot.querySelectorAll("table.stk").forEach((t) => {
+      const [head, ...rows] = t.rows, names = [...head.cells].map((c) => c.textContent);
+      t.classList.add("nar");
+      if (t.classList.contains("tt")) rows.forEach((r) => [...r.cells].forEach((c, i) => c.classList.toggle("l", i > 0)));
+      rows.forEach((r) => { if (r.cells[0].colSpan === 1) [...r.cells].forEach((c, i) => { if (i && names[i]) c.dataset.l = names[i]; c.classList.toggle("none", c.classList.contains("l") && c.textContent.trim() === "—"); }); });
+    });
+  }
+
   _events() {
     const root = this.shadowRoot;
     const trigger = (el) => el?.closest?.("[data-hl]");
@@ -592,7 +625,24 @@ class TcOptimalizacePanel extends HTMLElement {
       .kpi .l{font-size:12px;color:var(--secondary-text-color)}
       table{width:100%;border-collapse:collapse;font-size:14px}
       th,td{padding:6px 8px;text-align:right;border-bottom:1px solid var(--divider-color)}
+      td .link{white-space:nowrap} td{white-space:nowrap} td:first-child,td.l,td[colspan]{white-space:normal}
       th:first-child,td:first-child{text-align:left}
+      table.tight{font-variant-numeric:tabular-nums} .tight th{vertical-align:bottom;line-height:1.35} .tight th,.tight td{padding:7px 3px} .tight tr>:first-child{padding-left:0} .tight tr>:last-child{padding-right:0}
+      tr.day td{font-size:12px;font-weight:500;color:var(--secondary-text-color);padding-top:12px}
+      table.nar{min-width:0;display:block} .nar>tbody{display:block} .nar>tbody>tr:first-child{display:none}
+      .nar>tbody>tr{display:grid;grid-template-columns:1fr 1fr;gap:4px 18px;align-items:center;padding:10px 0;border-bottom:1px solid var(--divider-color)}
+      .nar>tbody>tr:last-child{border-bottom:none}
+      .nar>tbody>tr>td{border:none;padding:0;min-width:0;display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+      .nar>tbody>tr>td:empty{display:none}
+      .nar>tbody>tr>td[data-l]::before{content:attr(data-l);white-space:normal;text-align:left;font-size:12px;line-height:1.3;color:var(--secondary-text-color)}
+      .nar>tbody>tr>td:first-child{display:block;font-weight:500} .nar>tbody>tr>td:not([data-l]):not(:first-child){justify-content:flex-end}
+      .nar>tbody>tr>td.l,.nar>tbody>tr>td.full,.nar>tbody>tr>td[colspan]{grid-column:1/-1}
+      .nar>tbody>tr>td:first-child:has(+td.l){grid-column:1/-1} .nar>tbody>tr>td.l{display:block;position:relative;min-height:20px} .nar>tbody>tr>td.l[data-l]{padding-left:112px}
+      .nar>tbody>tr>td.l[data-l]::before{position:absolute;left:0;top:2px;width:104px} .nar>tbody>tr>td.none{display:none}
+      .nar>tbody>tr>td[colspan]{display:block}
+      table.cmpn{table-layout:fixed;font-size:13px} .cmpn th,.cmpn td{padding:2px 2px 8px;text-align:right} .cmpn th:first-child,.cmpn td:first-child{text-align:left}
+      .cmpn .nm td{border:none;padding:8px 0 0;font-size:12px;color:var(--secondary-text-color)} .cmpn .grp td{padding:14px 0 4px;font-size:14px}
+      .chg{border-top:1px solid var(--divider-color);padding:10px 0;font-size:14px}
       th{font-weight:500;color:var(--secondary-text-color);font-size:12px}
       .mine{color:var(--info-color,#039be5)} .good{color:var(--success-color,#43a047)} .bad{color:var(--error-color,#db4437)}
       .chip{display:inline-block;padding:2px 8px;border-radius:10px;font-size:12px;background:var(--secondary-background-color)}
@@ -645,6 +695,7 @@ class TcOptimalizacePanel extends HTMLElement {
     this._tipEl = null;
     this.shadowRoot.innerHTML = `<style>${css}</style>${head}${body}<div id="tip" role="status" hidden></div>`;
     scrolls().forEach(([k, el]) => { if (pos.has(k)) [el.scrollLeft, el.scrollTop] = pos.get(k); });
+    this._tidy();
     this._menuBtn();
     this._mark();
     this.shadowRoot.getElementById("sidebar")?.addEventListener("click", () =>
@@ -777,8 +828,8 @@ class TcOptimalizacePanel extends HTMLElement {
         view = `<tr><td colspan="4" style="padding:0 0 12px"><div class="scroll"><table><tr><th>Nastavení</th><th>V záloze</th><th>Teď v TČ</th></tr>${view}</table></div></td></tr>`;
       }
       return `<tr><td><button class="link" data-open="${k}" aria-expanded="${open}">${open ? "▾" : "▸"} ${tm(b.t)}</button></td><td class="l">${esc(b.name)}</td>
-        <td>${diff ? `${diff} hodnot jinak než teď` : "stejné jako teď"}</td>
-        <td><button class="ok" ${admin ? "" : "disabled"} data-act="restore_backup" data-id="${b.id}">Obnovit</button>
+        <td class="l">${diff ? `${diff} hodnot jinak než teď` : "stejné jako teď"}</td>
+        <td class="full"><button class="ok" ${admin ? "" : "disabled"} data-act="restore_backup" data-id="${b.id}">Obnovit</button>
         ${first ? "" : `<button ${admin ? "" : "disabled"} data-act="delete_backup" data-id="${b.id}">Smazat</button>`}</td></tr>${view}`;
     }).join("");
     const o = d.originals;
@@ -786,7 +837,7 @@ class TcOptimalizacePanel extends HTMLElement {
       ? `<p class="muted">Původní nastavení před první změnou: voda ${fmt(o.w_hi, 0)}/${fmt(o.w_lo, 0)} °C, korekce ${fmt(o.korekce, 0)} °C, noční režim ${o.night ? "zapnut" : "vypnut"} ${esc(o.night_from)}–${esc(o.night_to)}. <button ${admin ? "" : "disabled"} data-act="restore">Obnovit původní</button></p>` : "";
     return `<div class="card wide" id="backups"><h2>Zálohy nastavení TČ</h2>
       <div class="muted" style="margin-bottom:8px">Kliknutím na datum zobrazíte uložené hodnoty a porovnání se současným nastavením.</div>
-      ${rows ? `<div class="scroll"><table><tr><th>Datum</th><th class="l">Název</th><th>Rozdíl</th><th></th></tr>${rows}</table></div>` : `<div class="muted">Zatím žádná záloha.</div>`}${orig}
+      ${rows ? `<div class="scroll"><table class="stk"><tr><th>Datum</th><th class="l">Název</th><th class="l">Rozdíl</th><th></th></tr>${rows}</table></div>` : `<div class="muted">Zatím žádná záloha.</div>`}${orig}
       <div class="modes"><input id="bname" maxlength="80" placeholder="Název zálohy (nepovinný)" aria-label="Název zálohy" value="${esc(this._bname || "")}"><button ${admin ? "" : "disabled"} data-act="backup">Vytvořit zálohu nastavení</button></div></div>`;
   }
 
@@ -843,8 +894,12 @@ class TcOptimalizacePanel extends HTMLElement {
     }
     g += extra + hits;
     const side = (v) => (v == null ? "—" : `${fmt(Math.abs(v), 1, "°C")} ${v < 0 ? "pod" : "nad"}`);
-    const rows = ev.slice(-12).reverse().map((e) => `<tr data-hl="an-${new Date(e.t0).getTime()}" data-s="an-${new Date(e.t0).getTime()}"><td>${tm(e.t0)}</td><td>${fmt(e.dur, 0)} min</td><td>${fmt(e.gap, 0, e.gap == null ? "" : "min")}</td>
-      <td>${fmt(e.tank0, 1)} → ${fmt(e.tank1, 1)} °C</td><td>${fmt(e.target0, 1)} °C</td><td>${fmt(e.out, 1)} °C</td><td>${e.biv_s > 60 ? "elektrokotel" : ""}</td></tr>`).join("");
+    const kotel = (e) => (e.biv_s > 60 ? "elektrokotel" : "");
+    const rows = ev.length ? this._eventTable(ev.slice(-12).reverse(), (e) => `an-${new Date(e.t0).getTime()}`, [
+      ["Délka", "Délka<br>min", (e, p) => fmt(e.dur, 0, p ? "" : "min")], ["Pauza před", "Pauza<br>min", (e, p) => fmt(e.gap, 0, p ? "" : "min")],
+      ["Nádrž", "Nádrž<br>°C", (e, p) => `${fmt(e.tank0, 1)} → ${fmt(e.tank1, 1)}${p ? (kotel(e) ? `<span class="sub">${kotel(e)}</span>` : "") : " °C"}`],
+      ["Vypočtená", "Vypoč.<br>°C", (e, p) => fmt(e.target0, 1, p ? "" : "°C")], ["Venku", "Venku<br>°C", (e, p) => fmt(e.out, 1, p ? "" : "°C")],
+      ...(this._phone ? [] : [["", "", kotel]])]) : "";
     // stejné ukazatele pro TUV, aby šly oba ohřevy porovnat pod sebou
     const v = d.values || {}, ds = d.dhw_stats || {};
     const all = (d.dhw_events || []).map((e) => ({ t: new Date(e.t0).getTime(), z: new Date(e.t0).getTime() + (e.dur || 0) * 60e3, dur: e.dur || 0 })).sort((p, q) => p.t - q.t);
@@ -864,7 +919,7 @@ class TcOptimalizacePanel extends HTMLElement {
       ${kset("Ohřev AN (topení)", C.an, [kpi(fmt(h.an_starts, 0), "ohřevů AN za 24 h", "an"), kpi(fmt(h.an_run_avg, 1, "min"), "průměrná délka ohřevu", "an"),
         kpi(fmt(s.gap, 0, "min"), "obvyklá pauza (bez pauz s TUV)", "an-gap"), kpi(pct(h.an_frac), "času se AN nahřívá", "an"),
         kpi(side(s.on_diff), "vypočtenou teplotou se ohřev zapíná", "an-on"), kpi(side(s.off_diff), "vypočtenou teplotou se ohřev vypíná", "an-off")])}
-      ${rows ? `<div class="muted" style="margin-top:12px">Poslední ohřevy AN (ohřevy TUV jsou v kartě níže)</div><div class="scroll"><table><tr><th>Začátek</th><th>Délka</th><th>Pauza před</th><th>Nádrž</th><th>Vypočtená</th><th>Venku</th><th></th></tr>${rows}</table></div>` : `<div class="muted" style="margin-top:10px">Jednotlivé ohřevy se začnou zapisovat od instalace této verze.</div>`}
+      ${rows ? `<div class="muted" style="margin-top:12px">Poslední ohřevy AN (ohřevy TUV jsou v kartě níže)</div>${rows}` : `<div class="muted" style="margin-top:10px">Jednotlivé ohřevy se začnou zapisovat od instalace této verze.</div>`}
       <div class="muted" style="margin-top:8px">Ohřev AN nemá vlastní vypínač, zapíná ho regulace podle teploty nádrže. Integrace ho ovlivňuje nepřímo: korekcí ekvitermy (širší hystereze), omezením výkonu a teplotou vody.</div></div>`;
   }
 
@@ -874,6 +929,7 @@ class TcOptimalizacePanel extends HTMLElement {
     const run = all[0] && all[0].state === "running" ? { ...all[0], m: d.step_now } : null;
     const last = [...(run ? [run] : []), ...all.filter((s) => s.m && s !== all.find((x) => x.state === "running"))].slice(0, 3).reverse();
     if (!base) return `<div class="card wide"><h2>Porovnání změn</h2><div class="muted">Výchozí stav se teprve měří.</div></div>`;
+    const NOTE = "Barevně jsou hodnoty, které daná změna může ovlivnit. Procenta jsou proti výchozímu stavu a u topení, spotřeby a startů jsou přepočtená na stejné počasí, proto nemusí odpovídat prostému rozdílu čísel. „Vliv samotné změny“ porovnává dny se změnou a bez ní ve stejném období, u teploty vody období před ní a po ní.";
     const cols = [...last.map((s) => ({ head: `Změna č. ${s.id}`, sub: s.title, date: `${tm(s.start)} – ${s.end ? tm(s.end) : "teď"}`, m: s.m, s })),
       { head: "Posledních 7 dní", sub: "všechno dohromady", date: "", m: d.recent_m }];
     const AN = ["an", "an_run", "cop", "biv"], TUV = ["tuv", "e_d"];
@@ -896,11 +952,28 @@ class TcOptimalizacePanel extends HTMLElement {
       ${verdict("Proti předchozí změně", (s) => (s.vs_prev ? good(s.vs_prev.better) + bad(s.vs_prev.worse) || "bez znatelné změny" : ""))}
       ${verdict("Skóre", (s) => (s.res && s.res.gain != null ? `${signPct(s.res.gain)}${s.res.se != null ? `<span class="sub">± ${fmt(s.res.se * 100, 0)} %</span>` : ""}` : ""))}
       ${verdict("Výsledek", (s) => (s.state === "running" ? "probíhá" : `<b>${esc(s.note)}</b>`))}` : "";
+    // telefon: název hodnoty nad řádkem, sloupce jen krátce označené, slovní vyhodnocení každé změny zvlášť pod tabulkou
+    if (this._phone) {
+      const n = cols.length + 1, short = cols.map((c) => (c.s ? `č. ${c.s.id}` : "7 dní"));
+      const body = GROUPS.map(([g, color, list]) => `<tr class="grp"><td colspan="${n}">${dot(color)}${g}</td></tr>` + list.map(([name, key, dec, unit, dir, w]) =>
+        `<tr class="nm"><td colspan="${n}">${name}${unit && unit !== "×" ? ` (${unit})` : ""}</td></tr><tr><td>${base[key] == null ? "—" : fmt(key === "below" ? base[key] * 100 : base[key], dec)}</td>${cols.map((c) => cell(c.m, key, dec, "", dir, w, c.s)).join("")}</tr>`).join("")).join("");
+      const block = ({ s, date }) => {
+        const own = s.res ? good(s.res.better) + bad(s.res.worse) || "bez znatelné změny" : s.state === "running" ? "měří se" : "";
+        const prev = s.vs_prev ? good(s.vs_prev.better) + bad(s.vs_prev.worse) || "bez znatelné změny" : "";
+        const score = s.res && s.res.gain != null ? `${signPct(s.res.gain)}${s.res.se != null ? ` ± ${fmt(s.res.se * 100, 0)} %` : ""}` : "";
+        return `<div class="chg"><b>Změna č. ${s.id}: ${esc(s.title)}</b><div class="muted">${date}</div><div>Výsledek: <b>${s.state === "running" ? "probíhá" : esc(s.note)}</b>${score ? ` · skóre ${score}` : ""}</div>
+          ${own ? `<div class="muted" style="margin-top:6px">Vliv samotné změny</div>${own}` : ""}${prev ? `<div class="muted" style="margin-top:6px">Proti předchozí změně</div>${prev}` : ""}</div>`;
+      };
+      return `<div class="card wide"><h2>Porovnání změn</h2>
+        ${last.length ? "" : `<div class="muted" style="margin-bottom:8px">Zatím se nezkoušela žádná změna. Po první tady přibude její sloupec, vždy jsou vidět poslední tři.</div>`}
+        <table class="cmpn"><tr><th>Výchozí</th>${short.map((x) => `<th>${x}</th>`).join("")}</tr>${body}</table>${cols.filter((c) => c.s).map(block).join("")}
+        ${d.pending ? `<div class="chg"><b>Další návrh:</b> ${esc(d.pending.title)}</div>` : ""}<div class="muted" style="margin-top:8px">${NOTE}</div></div>`;
+    }
     const next = d.pending ? `<div style="margin-top:10px"><b>Další návrh:</b> ${esc(d.pending.title)}</div>` : "";
     return `<div class="card wide"><h2>Porovnání změn</h2>
       ${last.length ? "" : `<div class="muted" style="margin-bottom:8px">Zatím se nezkoušela žádná změna. Po první tady přibude její sloupec, vždy jsou vidět poslední tři.</div>`}
       <div class="scroll"><table class="cmp"><colgroup><col style="width:22%"><col style="width:11%">${cols.map(() => `<col style="width:${67 / cols.length}%">`).join("")}</colgroup><tr><th></th><th>Výchozí stav</th>${cols.map((c) => `<th>${esc(c.head)}<br>${esc(c.sub)}<br>${c.date}</th>`).join("")}</tr>${rows}${tail}</table></div>${next}
-      <div class="muted" style="margin-top:8px">Barevně jsou hodnoty, které daná změna může ovlivnit. Procenta jsou proti výchozímu stavu a u topení, spotřeby a startů jsou přepočtená na stejné počasí, proto nemusí odpovídat prostému rozdílu čísel. „Vliv samotné změny“ porovnává dny se změnou a bez ní ve stejném období, u teploty vody období před ní a po ní.</div></div>`;
+      <div class="muted" style="margin-top:8px">${NOTE}</div></div>`;
   }
 
   // srovnání před a po optimalizaci s exportem
@@ -916,7 +989,8 @@ class TcOptimalizacePanel extends HTMLElement {
       return `<div class="kpi"><div class="l">${name}${key === "e" && !r.real ? " (odhad)" : ""}</div><div class="v" style="color:${c.sure ? rtone(c, dir, k) : "inherit"}">${c.v == null ? "—" : rpct(c.v)}</div><div class="l">${fmt(a, dec)} → ${fmt(b, dec)} ${unit}${c.ci == null ? "" : `<br>± ${fmt(c.ci * 100, 0)} %${c.sure ? "" : ", neprůkazné"}`}</div></div>`;
     };
     const part = (name, c) => (c.H ? `<div><h3>${name}</h3>${repSvg(c, W, name)}</div>` : "");
-    const rows = repRows(r).map(([n, a, b, c, dir]) => `<tr><td>${n}</td><td>${a}</td><td>${b}</td><td style="color:${rtone(c, dir, k)}">${repChangeText(c)}</td></tr>`).join("");
+    const p = this._phone;
+    const rows = repRows(r).map(([n, a, b, c, dir]) => `${p ? `<tr class="nm"><td colspan="3">${n}</td></tr><tr>` : `<tr><td>${n}</td>`}<td>${a}</td><td>${b}</td><td style="color:${rtone(c, dir, k)}">${repChangeText(c)}</td></tr>`).join("");
     const set = repSetup(d), open = this._open.has("rep");
     return card(`<div class="muted">Před: ${rday(r.base.from)} – ${rday(r.base.to)} · Po: ${rday(r.after.from)} – ${rday(r.after.to)}${r.stage === "final" ? "" : " · <b>průběžný výsledek, hledání ještě běží</b>"}</div>
       <div class="rhead">${esc(repHead(r))}</div><div class="muted">${esc(repHouseText(r))}</div>
@@ -927,7 +1001,7 @@ class TcOptimalizacePanel extends HTMLElement {
         ${part(`Spotřeba podle venkovní teploty${r.real ? "" : " (odhad)"}`, repScatter(r, W, k, "e", "kWh za den"))}${part("Starty TČ podle venkovní teploty", repScatter(r, W, k, "starts", "startů za den"))}
         ${part("Teplota v domě (čárkovaně požadovaná)", repHouse(r, W, k))}</div>
       <div style="margin-top:12px"><button class="link" data-open="rep" aria-expanded="${open}">${open ? "▾" : "▸"} Tabulka, nastavení a jak výsledky číst</button>
-      ${open ? `<div class="scroll" style="margin-top:8px"><table><tr><th></th><th>Před</th><th>Po</th><th>Změna</th></tr>${rows}</table></div>
+      ${open ? `<div class="scroll" style="margin-top:8px"><table class="${p ? "cmpn" : ""}"><tr>${p ? "" : "<th></th>"}<th>Před</th><th>Po</th><th>Změna</th></tr>${rows}</table></div>
         <div class="eh" style="margin-top:12px">Co optimalizace nastavila</div><ul class="f">${(set.length ? set : ["Zatím nic, nastavení je stejné jako na začátku."]).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
         <div class="eh">Jak číst výsledky</div><ul class="f">${repNotes(r).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}</div>`);
   }
@@ -963,10 +1037,10 @@ class TcOptimalizacePanel extends HTMLElement {
       const res = s.res;
       return `<tr><td><button class="link" data-open="${k}" aria-expanded="${open}">${open ? "▾" : "▸"} č. ${s.id}</button></td><td class="l">${esc(s.title)}</td><td>${tm(s.start)}</td>
         <td class="l">${effects(res?.better, "good col") || "—"}</td><td class="l">${effects(res?.worse, "bad col") || "—"}</td>
-        <td>${res && res.gain != null ? signPct(res.gain) : "—"}</td><td>${s.state === "running" ? "probíhá" : esc(s.note)}</td></tr>${more}`;
+        <td>${res && res.gain != null ? signPct(res.gain) : "—"}</td><td class="l">${s.state === "running" ? "probíhá" : esc(s.note)}</td></tr>${more}`;
     }).join("");
     return `<div class="card wide"><h2>Historie změn</h2><div class="muted" style="margin-bottom:6px">Kliknutím na číslo zobrazíte všechny hodnoty.</div>
-      <div class="log scroll" style="max-height:560px"><table class="tt"><tr><th>Změna</th><th class="l">Co se změnilo</th><th>Začátek</th><th class="l">Lepší</th><th class="l">Horší</th><th>Skóre</th><th>Výsledek</th></tr>${rows}</table></div></div>`;
+      <div class="log scroll" style="max-height:560px"><table class="tt stk"><tr><th>Změna</th><th class="l">Co se změnilo</th><th>Začátek</th><th class="l">Lepší</th><th class="l">Horší</th><th>Skóre</th><th class="l">Výsledek</th></tr>${rows}</table></div></div>`;
   }
 
   _shownDays(d) { return (d.days || []).filter((x) => x.hours >= 6).slice(-45); }
@@ -1047,7 +1121,7 @@ class TcOptimalizacePanel extends HTMLElement {
       return `<tr><td>${dot(color[l.key] || C.house)}${esc(l.name)}</td><td class="l">${esc(l.label)}</td><td class="l">${esc(l.status_name)}${now}</td><td class="l">${l.result?.better ? effects(l.result.better, "good") || "—" : esc(l.result?.reason || "—")}</td><td class="l">${effects(l.result?.worse, "bad") || "—"}</td></tr>`;
     }).join("");
     const r = d.round || {};
-    return `<div class="card wide"><h2>Co se zkouší (kolo ${r.n || 1})</h2><div class="scroll"><table class="tt lev"><tr><th>Úprava</th><th class="l">Nastaveno</th><th class="l">Stav</th><th class="l">Naposledy lepší</th><th class="l">Naposledy horší</th></tr>${rows}</table></div>
+    return `<div class="card wide"><h2>Co se zkouší (kolo ${r.n || 1})</h2><div class="scroll"><table class="tt lev stk"><tr><th>Úprava</th><th class="l">Nastaveno</th><th class="l">Stav</th><th class="l">Naposledy lepší</th><th class="l">Naposledy horší</th></tr>${rows}</table></div>
       <div class="muted" style="margin-top:8px">Omezení výkonu se používá jen při průměrné venkovní teplotě nad ${fmt(d.cap_min_out, 0)} °C (hranici si integrace posouvá, když nestačí). Ohřev TUV se odkládá vypínačem, požadovaná teplota se nemění; začne se zkoušet, až bude z dat jasné, kdy běží ochrana proti legionele (nejpozději po 10 dnech měření).</div></div>`;
   }
 
@@ -1062,8 +1136,8 @@ class TcOptimalizacePanel extends HTMLElement {
     const ev = (d.dyn_events || []).map((e) => `<tr${e.bad ? ' class="off"' : ""}><td>${tm(e.t0)}${e.resp ? '<span class="sub">řízené měření</span>' : ""}${e.bad ? `<span class="sub">nepočítá se (${e.bad === "user" ? "vyřazeno" : "větrání"})</span>` : ""}</td><td><button ${admin} data-act="${e.bad ? "dyn_ok" : "dyn_bad"}" data-t="${esc(e.t0)}">${e.bad ? "Vrátit" : "Vyřadit"}</button></td><td>${fmt(e.out, 1)} °C</td><td>${m((new Date(e.on) - new Date(e.t0)) / 60e3)}</td><td>${m(e.d1)}</td><td>${m(e.d2)}</td><td>${m(e.r1)}</td><td>${m(e.back)}</td></tr>`).join("");
     const by = (d.by_out || []).map((b) => `<tr><td>${b.from} až ${b.to} °C</td><td>${fmt(b.hours, 0)} h</td><td>${fmt(b.an, 0)}×</td><td>${b.an_run ? fmt(b.an_run, 1, "min") : "—"}</td><td>${fmt(b.target, 1)} °C</td><td>${fmt(b.e_h, 1)} kWh</td><td>${fmt(b.cop, 2)}</td></tr>`).join("");
     return `<div class="card wide"><h2>${dot(C.house)}Odezva domu a vliv venkovní teploty</h2><ul class="f">${items}</ul>
-      ${ev ? `<div class="scroll"><table><tr><th>Podlaha stála od</th><th></th><th>Venku</th><th>Jak dlouho</th><th>Pokles o 0,1 °C</th><th>Pokles o 0,2 °C</th><th>Po zapnutí stoupá za</th><th>Zpět na teplotě za</th></tr>${ev}</table></div>` : ""}${again}
-      ${by ? `<h3 style="font-size:14px;font-weight:500;margin:16px 0 4px">${dot(C.an)}Topení podle aktuální venkovní teploty (21 dní, přepočteno na den)</h3><div class="scroll"><table><tr><th>Venku</th><th>Naměřeno</th><th>Ohřevy AN</th><th>Délka ohřevu</th><th>Vypočtená voda</th><th>Spotřeba topení</th><th>COP</th></tr>${by}</table></div>` : ""}</div>`;
+      ${ev ? `<div class="scroll"><table class="stk"><tr><th>Podlaha stála od</th><th></th><th>Venku</th><th>Jak dlouho</th><th>Pokles o 0,1 °C</th><th>Pokles o 0,2 °C</th><th>Po zapnutí stoupá za</th><th>Zpět na teplotě za</th></tr>${ev}</table></div>` : ""}${again}
+      ${by ? `<h3 style="font-size:14px;font-weight:500;margin:16px 0 4px">${dot(C.an)}Topení podle aktuální venkovní teploty (21 dní, přepočteno na den)</h3><div class="scroll"><table class="stk by"><tr><th>Venku</th><th>Naměřeno</th><th>Ohřevy AN</th><th>Délka ohřevu</th><th>Vypočtená voda</th><th>Spotřeba topení</th><th>COP</th></tr>${by}</table></div>` : ""}</div>`;
   }
 
   _dhw(d) {
@@ -1083,13 +1157,16 @@ class TcOptimalizacePanel extends HTMLElement {
       const H = RH * (24 / per);
       return `<svg class="chart" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="margin:4px 0 10px" role="img" aria-label="Ohřevy TUV podle hodiny">${g}</svg>`;
     };
-    const ev = (d.dhw_events || []).map((e) => `<tr data-hl="h-${new Date(e.t0).getHours()}" data-s="h-${new Date(e.t0).getHours()}"><td>${tm(e.t0)}</td><td>${fmt(e.dur, 0)} min</td><td>${fmt(e.temp0, 1)} → ${fmt(e.tmax, 1)} °C</td>
-      <td>${fmt(e.out, 1)} °C</td><td>${fmt(e.e, 2)} kWh</td><td>${e.restarts || ""}${e.biv_s > 60 ? " elektrokotel" : ""}</td></tr>`).join("");
+    const ev = (d.dhw_events || []).length ? this._eventTable(d.dhw_events, (e) => `h-${new Date(e.t0).getHours()}`, [
+      ["Délka", "Délka<br>min", (e, p) => fmt(e.dur, 0, p ? "" : "min")],
+      ["TUV", "TUV<br>°C", (e, p) => `${fmt(e.temp0, 1)} → ${fmt(e.tmax, 1)}${p ? (e.biv_s > 60 ? '<span class="sub">elektrokotel</span>' : "") : " °C"}`],
+      ["Venku", "Venku<br>°C", (e, p) => fmt(e.out, 1, p ? "" : "°C")], ["Odhad", "Odhad<br>kWh", (e, p) => fmt(e.e, 2, p ? "" : "kWh")],
+      ["Přerušení", "Přeru-<br>šení", (e, p) => `${e.restarts || ""}${!p && e.biv_s > 60 ? " elektrokotel" : ""}`]]) : "";
     return `<div class="card wide" id="dhw"><h2>${dot(C.tuv)}Ohřev TUV – statistiky a co by pomohlo</h2>
       <div class="muted" style="margin-bottom:6px">Požadovaná teplota TUV ${fmt(v.dhw_set, 0)} °C – integrace ji nemění. Teď ${fmt(v.dhw_temp, 1)} °C.</div>
       <ul style="margin:0 0 8px 18px;padding:0">${items}</ul>
       ${s.hours ? `<div class="muted">Počet ohřevů podle hodiny, kdy začaly (posledních 14 dní). Kliknutím na sloupec se označí ohřevy v tabulce a naopak.</div>${hist()}` : ""}
-      ${ev ? `<div class="scroll"><table><tr><th>Začátek</th><th>Délka</th><th>TUV</th><th>Venku</th><th>Odhad</th><th>Přerušení</th></tr>${ev}</table></div>` : ""}</div>`;
+      ${ev}</div>`;
   }
 
   _summer(d) {
@@ -1109,10 +1186,10 @@ class TcOptimalizacePanel extends HTMLElement {
     const items = (d.night_findings || []).map((f) => `<li>${esc(f)}</li>`).join("");
     const ev = (d.night_events || []).map((e) => `<tr><td>${tm(e.t)}</td><td>${e.active ? "spustil se" : "skončil"}</td>
       <td>${e.switch === null || e.switch === undefined ? "—" : e.switch ? "zap" : "vyp"}</td><td>${esc(e.from || "")}–${esc(e.to || "")}</td>
-      <td>${e.since_from ?? "—"} / ${e.since_to ?? "—"} / ${e.since_switch ?? "—"}</td></tr>`).join("");
+      <td class="full">${e.since_from ?? "—"} / ${e.since_to ?? "—"} / ${e.since_switch ?? "—"}</td></tr>`).join("");
     return `<div class="card wide"><h2>Noční režim TČ – co integrace zjistila</h2>
       <div class="muted" style="margin-bottom:6px">Stav zjišťování: ${esc(how || "zatím nezkoumáno")}</div><ul style="margin:0 0 8px 18px;padding:0">${items}</ul>
-      ${ev ? `<table><tr><th>Čas</th><th>Změna</th><th>Přepínač</th><th>Od–do</th><th>min od OD / od DO / od přepnutí</th></tr>${ev}</table>` : ""}</div>`;
+      ${ev ? `<table class="stk"><tr><th>Čas</th><th>Změna</th><th>Přepínač</th><th>Od–do</th><th>min od OD / od DO / od přepnutí</th></tr>${ev}</table>` : ""}</div>`;
   }
 
   _curve(d) {
@@ -1127,7 +1204,7 @@ class TcOptimalizacePanel extends HTMLElement {
         ${pt("1. Spodní venkovní teplota", v.o_lo, o.o_lo)}${pt("2. Horní teplota vody (při spodní venkovní)", v.w_hi, o.w_hi)}${pt("3. Horní venkovní teplota", v.o_hi, o.o_hi)}${pt("4. Spodní teplota vody (při horní venkovní)", v.w_lo, o.w_lo)}
         <tr><td>Korekce</td><td>${fmt(v.korekce, 0)} °C</td><td>${fmt(o.korekce, 0)} °C</td></tr></table>
       <div class="muted" style="margin:6px 0">Výpočet PLC (přímka mezi body): ${ver}</div>${res}
-      ${bands.length ? `<table><tr><th>Venkovní teplota (24 h)</th><th>Korekce pásma</th><th>Stav</th><th>Od</th></tr>${rows}</table>` : `<div class="muted">Ladění pásem začne po testech úprav.</div>`}
+      ${bands.length ? `<table class="tight"><tr><th>Venkovní teplota (24 h)</th><th>Korekce pásma</th><th>Stav</th><th>Od</th></tr>${rows}</table>` : `<div class="muted">Ladění pásem začne po testech úprav.</div>`}
       <div class="muted" style="margin-top:8px">Postup: v každém pásmu venkovní teploty integrace snižuje teplotu vody po 1 °C, dokud dům drží požadovanou teplotu (při chladnu ji vrátí). Jakmile zná aspoň dvě pásma, proloží jimi přímku a vybere takovou kombinaci všech čtyř bodů, která ji při celých stupních v PLC vystihne nejlépe.</div></div>`;
   }
 
