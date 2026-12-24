@@ -505,8 +505,8 @@ class TcOptimalizacePanel extends HTMLElement {
     });
     this._ro.observe(this);
     this._timer = setInterval(() => this._load(), 60000);
-    // u karty v dashboardu i klepnutí mimo ni
-    this._outside = (e) => { if (!e.composedPath().includes(this)) { this._tip(null); this._unpin(); } };
+    // u karty v dashboardu i klepnutí mimo ni a na její prázdný okraj vedle obsahu
+    this._outside = (e) => { if (!e.composedPath().includes(this.shadowRoot)) { this._tip(null); this._unpin(); } };
     document.addEventListener("click", this._outside);
     if (this._hass) this._load();
   }
