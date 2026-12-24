@@ -365,7 +365,7 @@ class TcOptimalizacePanel extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._data = null;
     this._err = null;
-    this._open = new Set();      // rozbalené zálohy a změny (zůstanou i po obnovení dat)
+    this._open = new Set(["det"]);   // podrobnosti jsou rozbalené; další zálohy a změny zůstanou i po obnovení dat
     this._pin = {};              // zvýraznění zapnuté kliknutím: id karty → klíče
     this._hover = null;          // zvýraznění pod myší: [id karty, klíče]
     this._events();
@@ -431,7 +431,7 @@ class TcOptimalizacePanel extends HTMLElement {
       const hit = el?.closest?.("[data-tip]") || null;
       if (hit !== this._tipEl) this._tip(hit);
       if (e.pointerType !== "mouse") return;
-      const t = trigger(el), key = t && !t.dataset.in ? [cardOf(t), t.dataset.hl] : null;
+      const t = trigger(el), key = t ? [cardOf(t), t.dataset.hl] : null;   // dlaždice „v grafu“ zvýrazní graf v cílové kartě
       if (String(key) !== String(this._hover)) { this._hover = key; this._mark(); }
     };
     root.addEventListener("pointermove", point);
@@ -958,8 +958,8 @@ class TcOptimalizacePanel extends HTMLElement {
     const run = all[0] && all[0].state === "running" ? { ...all[0], m: d.step_now } : null;
     const last = [...(run ? [run] : []), ...all.filter((s) => s.m && s !== all.find((x) => x.state === "running"))].slice(0, 3).reverse();
     if (!base) return `<div class="card wide"><h2>Porovnání změn</h2><div class="muted">Výchozí stav se teprve měří.</div></div>`;
-    const NOTE = "Barevně jsou hodnoty, které daná změna může ovlivnit. Procenta jsou proti výchozímu stavu a u topení, spotřeby a startů jsou přepočtená na stejné počasí, proto nemusí odpovídat prostému rozdílu čísel. „Vliv samotné změny“ porovnává dny se změnou a bez ní ve stejném období, u teploty vody období před ní a po ní.";
-    const cols = [...last.map((s) => ({ head: `Změna č. ${s.id}`, sub: s.title, date: `${tm(s.start)} – ${s.end ? tm(s.end) : "teď"}`, m: s.m, s })),
+    const NOTE = "Barevně jsou hodnoty, které daná změna může ovlivnit. Procenta jsou proti výchozímu stavu a u topení, spotřeby a startů jsou přepočtená na stejné počasí, proto nemusí odpovídat prostému rozdílu čísel. „Vliv samotné změny“ porovnává dny se změnou a bez ní ve stejném období, u teploty vody období před ní a po ní. Ohřevy a starty u zkoušek topení se počítají na stejné množství dodaného tepla: i když jich je za den méně, může být procento kladné, protože TČ dodalo tepla ještě méně. Rozdělaná zkouška se barvou nehodnotí.";
+    const cols = [...last.map((s) => ({ head: `Změna č. ${s.id}`, sub: s.title, date: `${tm(s.start)} – ${s.end ? tm(s.end) : "teď"}${s.state === "running" && s.m ? `<br>předběžně, naměřeno ${fmt(s.m.hours, 0, "h")}` : ""}`, m: s.m, s })),
       { head: "Posledních 7 dní", sub: "všechno dohromady", date: "", m: d.recent_m }];
     const AN = ["an", "an_run", "cop", "biv"], TUV = ["tuv", "e_d"];
     const cell = (m, key, dec, unit, dir, weather, s) => {
@@ -968,7 +968,8 @@ class TcOptimalizacePanel extends HTMLElement {
       const c = dir === 0 ? null : relChange(m, base, key, weather, s);
       // barvou se hodnotí jen to, co daná změna může ovlivnit
       const other = s && (s.key === "dhw" ? AN.includes(key) : TUV.includes(key));
-      const cls = c == null || other || Math.abs(c) < 0.02 ? "" : c * dir > 0 ? "good" : "bad";
+      // rozdělaná zkouška má málo hodin (chybí třeba noc), proto se ještě nehodnotí
+      const cls = c == null || other || s?.state === "running" || Math.abs(c) < 0.02 ? "" : c * dir > 0 ? "good" : "bad";
       return `<td>${val}${c == null ? "" : `<span class="sub ${cls}">${signPct(c)}</span>`}</td>`;
     };
     const rows = GROUPS.map(([g, color, list]) => `<tr class="grp"><td colspan="${cols.length + 2}">${dot(color)}${g}</td></tr>` + list.map(([name, key, dec, unit, dir, w]) =>

@@ -213,9 +213,9 @@ The **TČ Optimalizace** panel is in the sidebar:
 - **Before and after** – the baseline against the optimized operation, with charts, uncertainty and export to PDF or CSV (see below).
 - **House response, night mode, backups, log** – what the integration found out and did.
 
-Hourly charts, tests, curve, history, backups and the log are under **Podrobnosti** (Details).
+Hourly charts, tests, curve, history, backups and the log are under **Podrobnosti** (Details), which is open by default.
 
-Click a legend item, a value or a table row to highlight it in the chart; click again or anywhere else to cancel. Tap or hover over a chart to see the numbers.
+Hover over or click a legend item, a value or a table row to highlight it in the chart; click again or anywhere else to cancel. Tap or hover over a chart to see the numbers.
 
 ## Before and after
 
@@ -557,9 +557,9 @@ Hlavní vypínač TČ a nouzový provoz integrace neovládá.
 - **Porovnání a historie změn** – výchozí stav vedle posledních tří změn a všechny dosavadní změny.
 - **Odezva domu, noční režim, zálohy, záznam** – co integrace zjistila a udělala.
 
-Hodinové grafy, zkoušky, křivka, historie, zálohy a záznam jsou pod tlačítkem **Podrobnosti**.
+Hodinové grafy, zkoušky, křivka, historie, zálohy a záznam jsou v části **Podrobnosti**, která je po otevření rozbalená.
 
-Kliknutí na popisek, hodnotu nebo řádek tabulky ji zvýrazní v grafu, dalším kliknutím nebo kliknutím kamkoli vedle se zvýraznění zruší. Klepnutí na graf nebo najetí myší ukáže čísla.
+Najetí myší nebo kliknutí na popisek, hodnotu nebo řádek tabulky ji zvýrazní v grafu, dalším kliknutím nebo kliknutím kamkoli vedle se zvýraznění zruší. Klepnutí na graf nebo najetí myší ukáže čísla.
 
 ## Před a po
 
