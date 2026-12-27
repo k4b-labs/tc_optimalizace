@@ -156,6 +156,20 @@ const rday = (iso) => (iso ? `${Number(iso.slice(8, 10))}. ${Number(iso.slice(5,
 const rpct = (v, d = 0) => (Math.abs(v * 100) < 0.5 / 10 ** d ? fmt(0, d, "%") : `${v > 0 ? "+" : "−"}${fmt(Math.abs(v) * 100, d, "%")}`);
 const rtone = (c, dir, k) => (!c || !c.sure ? k.mut : c.v * dir > 0 ? k.good : k.bad);
 
+// Zvýraznění a popisky v panelu; do PDF (INK) se neviditelné plochy nekreslí. Klíče: ukazatel (e, an, …), období r0 / r1, den rd-…
+const repMark = (keys) => `class="m" data-s="${keys}"`;
+const repHit = (k, hl, tip, tag, attrs) => (k === THEME ? `<${tag} class="hit" data-hl="${hl}" data-tip="${esc(tip)}" ${attrs}/>` : "");
+const repDayTip = (d, i, r) => [`${rday(d.date)} (${i ? "po" : "před"})`, d.out == null ? "" : `venku ${fmt(d.out, 1, "°C").replace("-", "−")}`,
+  `spotřeba ${d.e == null ? "nejde odhadnout (omezený výkon)" : fmt(d.e, 1, "kWh") + (r.real ? "" : " (odhad)")}`,
+  `starty TČ ${fmt(d.starts, 0)}×, ohřevy AN ${fmt(d.an, 0)}×, TUV ${fmt(d.tuv, 0)}×`,
+  d.house == null ? "" : `dům ${fmt(d.house, 2, "°C")}${d.dev == null ? "" : `, požadovaná ${fmt(d.house - d.dev, 1, "°C")}`}`,
+  d.used ? "" : "do srovnání se nepočítá (jiné počasí)"].filter(Boolean).join("\n");
+const repTip = (r, key, name, unit, dec) => {
+  const [a, b] = r.norm[key] || [r.base.m[key], r.after.m[key]], c = r.changes[key];
+  return [`${name}${key === "e" && !r.real ? " (odhad)" : ""}`, `před ${fmt(a, dec)}, po ${fmt(b, dec)} ${unit}`,
+    c?.v == null ? "" : `změna ${rpct(c.v)}${c.ci == null ? "" : ` ± ${fmt(c.ci * 100, 0)} %`}`, c?.v == null ? "" : c.sure ? "průkazný rozdíl" : "neprůkazné, může být náhoda"].filter(Boolean).join("\n");
+};
+
 // změna v % s intervalem nejistoty
 function repChange(r, W, k) {
   const list = RCH.filter(([key]) => r.changes[key]?.v != null), L = Math.min(170, W * 0.4), RR = 48, row = 30, H = list.length * row + 34;
@@ -163,11 +177,12 @@ function repChange(r, W, k) {
   const { step, top } = nice(max, 2, 0.05), w = W - L - RR, x = (v) => L + (w / 2) * (1 + Math.max(-top, Math.min(top, v)) / top);
   let s = "";
   for (let v = -top; v <= top + 1e-9; v += step) s += `<line x1="${x(v)}" x2="${x(v)}" y1="4" y2="${H - 26}" stroke="${Math.abs(v) < 1e-9 ? k.mut : k.grid}"/>${rtext(x(v), H - 10, rpct(v), k.mut, 11, 'text-anchor="middle"')}`;
-  list.forEach(([key, name, , , dir], i) => {
+  list.forEach(([key, name, unit, dec, dir], i) => {
     const c = r.changes[key], y = 4 + row * i + row / 2, col = rtone(c, dir, k), a = Math.min(x(0), x(c.v));
-    s += rtext(0, y + 4, name, k.fg, 12) + `<rect x="${a}" y="${y - 7}" width="${Math.max(1, Math.abs(x(c.v) - x(0)))}" height="14" rx="2" fill="${col}" fill-opacity="${c.sure ? 1 : 0.55}"/>`;
+    s += `<g ${repMark(key)}>` + rtext(0, y + 4, name, k.fg, 12) + `<rect x="${a}" y="${y - 7}" width="${Math.max(1, Math.abs(x(c.v) - x(0)))}" height="14" rx="2" fill="${col}" fill-opacity="${c.sure ? 1 : 0.55}"/>`;
     if (c.ci != null) s += `<path d="M${x(c.v - c.ci)} ${y}H${x(c.v + c.ci)}M${x(c.v - c.ci)} ${y - 4}v8M${x(c.v + c.ci)} ${y - 4}v8" stroke="${k.fg}" stroke-width="1.2" fill="none"/>`;
-    s += rtext(W, y + 4, rpct(c.v), col, 12, 'text-anchor="end" font-weight="bold"');
+    s += rtext(W, y + 4, rpct(c.v), col, 12, 'text-anchor="end" font-weight="bold"') + "</g>"
+      + repHit(k, key, repTip(r, key, name, unit, dec), "rect", `x="0" y="${4 + row * i}" width="${W}" height="${row}"`);
   });
   return { s, H };
 }
@@ -176,13 +191,14 @@ function repChange(r, W, k) {
 function repBars(r, W, k) {
   const list = RCH.filter(([key]) => r.norm[key]?.every((v) => v != null)), H = 170, n = list.length, bw = W / n, base = H - 34;
   let s = "";
-  list.forEach(([key, name, unit], i) => {
+  list.forEach(([key, name, unit, dec], i) => {
     const [a, b] = r.norm[key], m = Math.max(a, b) || 1, h = (v) => (base - 22) * (v / m), w = Math.min(34, bw * 0.34), c = bw * (i + 0.5);
     const words = name.replace("čerpadla podlahy", "čerpadla").replace("Spotřeba elektřiny", "Spotřeba").split(" ");
-    [[a, R0, c - w - 1], [b, R1, c + 1]].forEach(([v, col, x]) => {
-      s += `<rect x="${x}" y="${base - h(v)}" width="${w}" height="${h(v)}" rx="2" fill="${col}"/>${rtext(x + w / 2, base - h(v) - 5, fmt(v, 1), k.fg, 11, 'text-anchor="middle"')}`;
+    [[a, R0, c - w - 1], [b, R1, c + 1]].forEach(([v, col, x], j) => {
+      s += `<rect ${repMark(`${key} r${j}`)} x="${x}" y="${base - h(v)}" width="${w}" height="${h(v)}" rx="2" fill="${col}"/>${rtext(x + w / 2, base - h(v) - 5, fmt(v, 1), k.fg, 11, 'text-anchor="middle"')}`;
     });
-    s += rtext(c, base + 14, words.join(" "), k.fg, Math.min(11, bw / 7.2), 'text-anchor="middle"') + rtext(c, base + 27, key === "e" ? "kWh/den" : unit, k.mut, 10, 'text-anchor="middle"');
+    s += rtext(c, base + 14, words.join(" "), k.fg, Math.min(11, bw / 7.2), 'text-anchor="middle"') + rtext(c, base + 27, key === "e" ? "kWh/den" : unit, k.mut, 10, 'text-anchor="middle"')
+      + repHit(k, key, repTip(r, key, name, unit, dec), "rect", `x="${bw * i}" y="0" width="${bw}" height="${H}"`);
   });
   return { s: s + `<line x1="0" x2="${W}" y1="${base}" y2="${base}" stroke="${k.mut}"/>`, H };
 }
@@ -193,7 +209,7 @@ function repScatter(r, W, k, key, unit) {
   if (!all.length) return { s: "", H: 0 };
   const x0 = Math.floor(Math.min(...all.map((d) => d.out)) - 0.5), x1 = Math.ceil(Math.max(...all.map((d) => d.out)) + 0.5);
   const { step, top } = nice(Math.max(1, ...all.map((d) => d[key])), 4), x = (v) => L + ((W - L - RR) * (v - x0)) / (x1 - x0), y = (v) => T + (H - T - B) * (1 - v / top);
-  let s = rtext(0, 11, unit, k.mut, 11);
+  let s = rtext(0, 11, unit, k.mut, 11), hits = "";
   for (let v = 0; v <= top + 1e-9; v += step) s += `<line x1="${L}" x2="${W - RR}" y1="${y(v)}" y2="${y(v)}" stroke="${k.grid}"/>${rtext(L - 6, y(v) + 4, fmt(v, step < 1 ? 1 : 0), k.mut, 11, 'text-anchor="end"')}`;
   const xs = Math.max(1, Math.ceil((x1 - x0) / 7));
   for (let v = x0; v <= x1; v += xs) s += rtext(x(v), H - 18, fmt(v, 0).replace("-", "−"), k.mut, 11, 'text-anchor="middle"');
@@ -204,15 +220,17 @@ function repScatter(r, W, k, key, unit) {
       const mx = u.reduce((a, d) => a + d.out, 0) / u.length, my = u.reduce((a, d) => a + d[key], 0) / u.length;
       const sxx = u.reduce((a, d) => a + (d.out - mx) ** 2, 0), b = sxx ? u.reduce((a, d) => a + (d.out - mx) * (d[key] - my), 0) / sxx : 0;
       const lo = Math.min(...u.map((d) => d.out)), hi = Math.max(...u.map((d) => d.out)), f = (o) => Math.max(0, Math.min(top, my + b * (o - mx)));
-      if (hi - lo >= 2) s += `<line x1="${x(lo)}" y1="${y(f(lo))}" x2="${x(hi)}" y2="${y(f(hi))}" stroke="${col}" stroke-width="2"/>`;
+      if (hi - lo >= 2) s += `<line ${repMark(`${key} r${i}`)} x1="${x(lo)}" y1="${y(f(lo))}" x2="${x(hi)}" y2="${y(f(hi))}" stroke="${col}" stroke-width="2"/>`;
     }
     // před = čtverec, po = kolečko; nepoužité dny (jiné počasí) jen obrysem
     l.forEach((d) => {
       const st = d.used ? `fill="${col}" fill-opacity=".8"` : `fill="none" stroke="${col}" stroke-opacity=".6"`;
-      s += i ? `<circle cx="${x(d.out)}" cy="${y(d[key])}" r="4" ${st}/>` : `<rect x="${x(d.out) - 3.5}" y="${y(d[key]) - 3.5}" width="7" height="7" ${st}/>`;
+      const m = repMark(`${key} r${i} rd-${d.date}`);
+      s += i ? `<circle ${m} cx="${x(d.out)}" cy="${y(d[key])}" r="4" ${st}/>` : `<rect ${m} x="${x(d.out) - 3.5}" y="${y(d[key]) - 3.5}" width="7" height="7" ${st}/>`;
+      hits += repHit(k, `rd-${d.date}`, repDayTip(d, i, r), "circle", `cx="${x(d.out)}" cy="${y(d[key])}" r="10"`);
     });
   });
-  return { s, H };
+  return { s: s + hits, H };
 }
 
 // teplota v domě po dnech, aby bylo vidět, že úspora není na úkor pohodlí
@@ -224,12 +242,12 @@ function repHouse(r, W, k) {
   const w = (W - L - gap) / (a.length + b.length), step = hi - lo > 3 ? 1 : 0.5;
   let s = rtext(0, 11, "°C", k.mut, 11);
   for (let t = lo; t <= hi + 1e-9; t += step) s += `<line x1="${L}" x2="${W}" y1="${y(t)}" y2="${y(t)}" stroke="${k.grid}"/>${rtext(L - 6, y(t) + 4, fmt(t, 1), k.mut, 11, 'text-anchor="end"')}`;
-  [[a, L, R0, "před"], [b, L + w * a.length + gap, R1, "po"]].forEach(([l, x0, col, name]) => {
+  [[a, L, R0, "před"], [b, L + w * a.length + gap, R1, "po"]].forEach(([l, x0, col, name], j) => {
     const p = l.map((d, i) => [x0 + w * (i + 0.5), d]).filter(([, d]) => d.house != null);
     if (!p.length) return;
     const q = p.filter(([, d]) => d.dev != null);
     if (q.length) s += `<path d="${q.map(([x, d], i) => `${i ? "L" : "M"}${x - w / 2} ${y(d.house - d.dev)}L${x + w / 2} ${y(d.house - d.dev)}`).join("")}" stroke="${k.mut}" stroke-dasharray="4 3" fill="none"/>`;
-    s += `<path d="${p.map(([x, d], i) => `${i ? "L" : "M"}${x} ${y(d.house)}`).join("")}" stroke="${col}" stroke-width="2" fill="none"/>${p.map(([x, d]) => `<circle cx="${x}" cy="${y(d.house)}" r="2.5" fill="${col}"/>`).join("")}`;
+    s += `<path ${repMark(`house r${j}`)} d="${p.map(([x, d], i) => `${i ? "L" : "M"}${x} ${y(d.house)}`).join("")}" stroke="${col}" stroke-width="2" fill="none"/>${p.map(([x, d]) => `<circle ${repMark(`house r${j} rd-${d.date}`)} cx="${x}" cy="${y(d.house)}" r="2.5" fill="${col}"/>${repHit(k, `rd-${d.date}`, repDayTip(d, j, r), "rect", `x="${x - w / 2}" y="${T}" width="${w}" height="${H - T - B}"`)}`).join("")}`;
     s += rtext(x0 + (w * l.length) / 2, H - 6, name, k.mut, 11, 'text-anchor="middle"');
   });
   return { s, H };
@@ -493,7 +511,7 @@ class TcOptimalizacePanel extends HTMLElement {
       const keys = now ? now.split(" ") : [];
       card.querySelectorAll("[data-s]").forEach((el) => el.classList.toggle("lit", keys.some((k) => el.dataset.s.split(" ").includes(k))));
       // když v grafu není co zvýraznit (třeba dnes ještě neběžel žádný ohřev), nic se neztlumí
-      card.querySelectorAll("svg.chart").forEach((g) => g.classList.toggle("dim", !!g.querySelector(".m.lit")));
+      card.querySelectorAll("svg.chart,svg.rep").forEach((g) => g.classList.toggle("dim", !!g.querySelector(".m.lit")));
       card.querySelectorAll(".leg,.kpi[data-hl]:not([data-in])").forEach((el) => {
         el.classList.toggle("pin", el.dataset.hl === pin);
         el.setAttribute("aria-pressed", el.dataset.hl === pin);
@@ -674,7 +692,7 @@ class TcOptimalizacePanel extends HTMLElement {
       .log{max-height:360px;overflow:auto}
       .log div{padding:6px 0;border-bottom:1px solid var(--divider-color);font-size:13px}
       .tag{font-size:11px;padding:1px 6px;border-radius:6px;color:#fff;margin-right:6px}
-      svg.rep{display:block;max-width:100%;height:auto} .rhead{font-size:18px;font-weight:500;margin:4px 0}
+      svg.rep{display:block;touch-action:pan-y;max-width:100%;height:auto} .rhead{font-size:18px;font-weight:500;margin:4px 0}
       .rgrid{display:grid;gap:20px;grid-template-columns:repeat(auto-fit,minmax(min(380px,100%),1fr));margin-top:14px} .rgrid h3{font-size:14px;font-weight:500;margin:0 0 8px}
       svg.chart{display:block;touch-action:pan-y;overflow:visible}
       svg.chart text{fill:var(--primary-text-color);opacity:.8;font-size:13px}
@@ -1039,17 +1057,18 @@ class TcOptimalizacePanel extends HTMLElement {
     const full = this._chartW(), W = full >= 780 ? (full - 20) / 2 : full, k = THEME;
     const tile = ([key, name, unit, dec, dir]) => {
       const [a, b] = r.norm[key] || [r.base.m[key], r.after.m[key]], c = r.changes[key];
-      return `<div class="kpi"><div class="l">${name}${key === "e" && !r.real ? " (odhad)" : ""}</div><div class="v" style="color:${c.sure ? rtone(c, dir, k) : "inherit"}">${c.v == null ? "—" : rpct(c.v)}</div><div class="l">${fmt(a, dec)} → ${fmt(b, dec)} ${unit}${c.ci == null ? "" : `<br>± ${fmt(c.ci * 100, 0)} %${c.sure ? "" : ", neprůkazné"}`}</div></div>`;
+      return `<div class="kpi" data-hl="${key}" role="button" tabindex="0"><div class="l">${name}${key === "e" && !r.real ? " (odhad)" : ""}</div><div class="v" style="color:${c.sure ? rtone(c, dir, k) : "inherit"}">${c.v == null ? "—" : rpct(c.v)}</div><div class="l">${fmt(a, dec)} → ${fmt(b, dec)} ${unit}${c.ci == null ? "" : `<br>± ${fmt(c.ci * 100, 0)} %${c.sure ? "" : ", neprůkazné"}`}</div></div>`;
     };
     const part = (name, c) => (c.H ? `<div><h3>${name}</h3>${repSvg(c, W, name)}</div>` : "");
     const p = this._phone;
-    const rows = repRows(r).map(([n, a, b, c, dir]) => `${p ? `<tr class="nm"><td colspan="3">${n}</td></tr><tr>` : `<tr><td>${n}</td>`}<td>${a}</td><td>${b}</td><td style="color:${rtone(c, dir, k)}">${repChangeText(c)}</td></tr>`).join("");
+    const rows = repRows(r).map(([n, a, b, c, dir], i) => [RCH[i] ? ` data-hl="${RCH[i][0]}" data-s="${RCH[i][0]}"` : "", n, a, b, c, dir])
+      .map(([hl, n, a, b, c, dir]) => `${p ? `<tr class="nm"${hl}><td colspan="3">${n}</td></tr><tr${hl}>` : `<tr${hl}><td>${n}</td>`}<td>${a}</td><td>${b}</td><td style="color:${rtone(c, dir, k)}">${repChangeText(c)}</td></tr>`).join("");
     const set = repSetup(d), open = this._open.has("rep");
     return card(`<div class="muted">Před: ${rday(r.base.from)} – ${rday(r.base.to)} · Po: ${rday(r.after.from)} – ${rday(r.after.to)}${r.stage === "final" ? "" : " · <b>průběžný výsledek, hledání ještě běží</b>"}</div>
       <div class="rhead">${esc(repHead(r))}</div><div class="muted">${esc(repHouseText(r))}</div>
       <div class="kpis" style="margin-top:12px">${RCH.filter(([key]) => r.changes[key]).map(tile).join("")}</div>
       <div class="modes" style="margin-top:12px"><button class="on" data-save="pdf">Stáhnout PDF</button><button data-save="csv">Stáhnout data (CSV)</button></div>
-      <div class="legend">${dot(R0)}před ${dot(R1)}po optimalizaci</div>
+      <div class="legend">${leg("r0", R0, "před")}${leg("r1", R1, "po optimalizaci")}</div>
       <div class="rgrid">${part("Změna a její nejistota", repChange(r, W, k))}${part("Před a po při stejném počasí", repBars(r, W, k))}
         ${part(`Spotřeba podle venkovní teploty${r.real ? "" : " (odhad)"}`, repScatter(r, W, k, "e", "kWh za den"))}${part("Starty TČ podle venkovní teploty", repScatter(r, W, k, "starts", "startů za den"))}
         ${part("Teplota v domě (čárkovaně požadovaná)", repHouse(r, W, k))}</div>
