@@ -19,6 +19,7 @@ OUT_TOL = 1.0           # o kolik °C smí den přesahovat rozsah venkovních te
 RUNNING_DAYS = 14
 MAX_AFTER = 90
 WEATHER = ("an", "starts", "pump", "e_h")
+CAP_DAY = 0.1           # den s větším podílem omezeného výkonu: spotřebu nejde z výkonu v % odhadnout
 
 
 def _merge(days: list[dict]) -> dict:
@@ -113,6 +114,8 @@ def build(tr: Tracker, st: dict, now: datetime) -> dict[str, Any]:
         pts = []
         for d, b in group.items():
             m = _metrics(b)
+            if not real and (m["cap"] or 0) > CAP_DAY:
+                m["e"] = None
             pts.append({"date": d, "used": d in pick, **{k: m[k] for k in ("out", "dd", "an", "tuv", "starts", "e", "house", "dev", "cop")}})
         return {"from": min(group, default=None), "to": max(group, default=None), "n": len(group), "used": len(pick), "days": pts,
                 "m": _metrics(_merge(list(pick.values()))) if pick else None}
@@ -122,7 +125,12 @@ def build(tr: Tracker, st: dict, now: datetime) -> dict[str, Any]:
     m0, m1 = out["base"]["m"], out["after"]["m"]
     dd = (m0["dd"] + m1["dd"]) / 2
     norm = {k: [x[k] / x["dd"] * dd if x.get(k) is not None else None for x in (m0, m1)] for k in WEATHER}
+    norm["starts"] = [x["starts_h"] / x["dd"] * dd + x["starts_d"] for x in (m0, m1)]      # starty s TUV na počasí nezávisí
     norm["tuv"] = [m0["tuv"], m1["tuv"]]
     norm["e"] = [(x["e_h"] or 0) / x["dd"] * dd + (x["e_d"] or 0) for x in (m0, m1)]
-    out.update(ok=True, dd=dd, norm=norm, changes=_with_ci(list(ub.values()), list(ua.values())))
+    changes = _with_ci(list(ub.values()), list(ua.values()))
+    guess = score.blind(m1, m0)
+    if guess and changes["e"]["v"] is not None:
+        norm["e"][1] = norm["e"][0] * (1 + changes["e"]["v"])
+    out.update(ok=True, dd=dd, norm=norm, changes=changes, guess=guess)
     return out

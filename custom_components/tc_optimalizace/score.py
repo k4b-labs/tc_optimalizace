@@ -11,6 +11,7 @@ COMFORT_DEV = 0.10
 COMFORT_BELOW = 0.03
 MIN_GAIN = 0.03         # nejmenší celkové zlepšení, aby se změna nechala
 MIN_HEAT = 0.85         # se změnou musí TČ dodat aspoň tolik tepla (na stejné počasí) co bez ní, jinak si ho půjčuje z podlahy
+CAP_DIFF = 0.1          # o tolik se musí lišit podíl času s omezeným výkonem, aby nešlo teplo odhadnout z výkonu v %
 MAX_E_WORSE = 0.03      # spotřeba se nesmí zhoršit o víc
 # skóre = úspora spotřeby + váha × úbytek zapínání (100 % zapínání méně má cenu tolika % spotřeby)
 W_AN, W_TUV, W_PUMP = 0.20, 0.10, 0.05
@@ -28,6 +29,7 @@ def metrics(s: dict) -> dict[str, Any]:
         "hours": s["hours"], "dd": day(s["dd"]), "out": s["out_mean"],
         "an": s["an_per_day"], "an_run": s["an_run_avg"], "an_h": None if s["an_frac"] is None else s["an_frac"] * 24,
         "tuv": day(s["tuv_starts"]), "starts": day(s["starts_h"] + s["starts_d"]),
+        "starts_h": day(s["starts_h"]), "starts_d": day(s["starts_d"]), "cap": s["cap_frac"], "real": s["real"],
         "e": day(s["e_tot"]), "e_h": day(s["e_h"]), "e_d": day(s["e_d"]), "cop": s["cop_h"],
         "pump": day(s["pump_starts"]), "pump_h": None if s["pump_duty"] is None else s["pump_duty"] * 24,
         "circ": day(s["circ_h"]), "biv": day(s["biv_h_min"]), "tank": s["tank_mean"],
@@ -47,6 +49,12 @@ SCOPE = {"dhw": ("e", "tuv"), "hyst": ("e", "an", "starts", "pump"), "pump": ("e
 HEAT_LEVERS = ("hyst", "pump", "cap", "block")
 
 
+def blind(m: dict, ref: dict) -> bool:
+    """Teplo a spotřeba z odhadu se nedají porovnat: jen v jednom období byl omezený výkon. TČ pak hlásí asi poloviční
+    výkon v %, ale nádrž ohřívá skoro stejně rychle, takže odhad by ukázal úsporu, která není."""
+    return not (m.get("real") and ref.get("real")) and abs((m.get("cap") or 0) - (ref.get("cap") or 0)) > CAP_DIFF
+
+
 def heat_ratio(m: dict, ref: dict) -> float | None:
     """Kolik tepla na stejné počasí dodalo TČ v m proti ref."""
     q = [(x["e_h"] or 0) * (x["cop"] or 0) / x["dd"] if (x.get("dd") or 0) >= 0.5 else 0 for x in (m, ref)]
@@ -56,28 +64,37 @@ def heat_ratio(m: dict, ref: dict) -> float | None:
 def changes(m: dict, ref: dict, lever: str | None = None, same_heat: bool = False) -> dict[str, float | None]:
     """Relativní změny m proti ref přepočtené na stejné počasí (denostupně); TUV na počasí nezávisí.
     Zkoušky topení (lever) střídají dny a podlaha si mezi nimi teplo půjčuje, proto se u nich porovnává
-    stejné množství dodaného tepla: spotřeba podle COP, ohřevy a starty na kWh tepla."""
+    stejné množství dodaného tepla: spotřeba podle COP, ohřevy a starty na kWh tepla. Když teplo nejde odhadnout (blind),
+    bere se v obou obdobích stejné. U zkoušek topení se počítají jen starty pro topení."""
     d1, d0 = m.get("dd"), ref.get("dd")
     if not d1 or not d0 or d1 < 0.5 or d0 < 0.5:
         return {k: None for k, _, _ in CHANGES}
-    r = heat_ratio(m, ref) if lever in HEAT_LEVERS or same_heat else None
+    guess = blind(m, ref)
+    r = heat_ratio(m, ref) if (lever in HEAT_LEVERS or same_heat) and not guess else None
     dd = (d1 + d0) / 2
     heat = lambda x: (x["e_h"] or 0) / x["dd"] * dd  # noqa: E731
     tuv = lambda x: x["e_d"] or 0  # noqa: E731
     total = heat(ref) + tuv(ref)
     if lever == "dhw":
         de = (tuv(m) - tuv(ref)) / total if total else None
+    elif guess:
+        td = tuv(ref) * (m["tuv"] / ref["tuv"] if lever is None and m.get("tuv") and ref.get("tuv") else 1)
+        de = (heat(ref) * ref["cop"] / m["cop"] + td) / total - 1 if total and m.get("cop") and ref.get("cop") else None
     elif r:
         de = (heat(ref) * ref["cop"] / m["cop"] + (tuv(m) if same_heat else tuv(ref))) / total - 1
     else:
         de = (heat(m) + tuv(m)) / total - 1 if total else None
     per = lambda k: _rel(None if m.get(k) is None else m[k] / d1, None if ref.get(k) is None else ref[k] / d0)  # noqa: E731
-    if r:
-        an, starts = per("an"), per("starts")
-        out_h = {"an": None if an is None else (1 + an) / r - 1, "starts": None if starts is None else (1 + starts) / r - 1}
+    an = per("an")
+    if m.get("starts_h") is None or ref.get("starts_h") is None:       # uložené výsledky starších verzí
+        starts = per("starts")
+        starts = None if starts is None else (1 + starts) / (r or 1) - 1
     else:
-        out_h = {}
-    out = {"e": de, "an": per("an"), "tuv": _rel(m.get("tuv"), ref.get("tuv")), "starts": per("starts"), "pump": per("pump"), **out_h}
+        # na počasí závisí jen starty pro topení, starty s ohřevem TUV ne
+        total_s = lambda x, q: x["starts_h"] / x["dd"] * dd / q + (0 if lever else x["starts_d"])  # noqa: E731
+        starts = _rel(total_s(m, r or 1), total_s(ref, 1))
+    out = {"e": de, "an": None if an is None else (1 + an) / (r or 1) - 1, "tuv": _rel(m.get("tuv"), ref.get("tuv")),
+           "starts": starts, "pump": per("pump")}
     return {k: v if k in SCOPE.get(lever or "", out) else None for k, v in out.items()}
 
 
@@ -123,10 +140,12 @@ def evaluate(m: dict, ref: dict, lever: str | None = None) -> dict[str, Any]:
                 "reason": "málo dat (chybí topná sezóna)"}
     comfort = (m["below"] or 0) <= (ref["below"] or 0) + COMFORT_BELOW and (m["dev"] or 0) >= (ref["dev"] or 0) - COMFORT_DEV
     biv = (m["biv"] or 0) <= (ref["biv"] or 0) + 10
-    heat = heat_ratio(m, ref) if lever in HEAT_LEVERS else None
+    heat = heat_ratio(m, ref) if lever in HEAT_LEVERS and not blind(m, ref) else None
     short = heat is not None and heat < MIN_HEAT         # při trvalém používání by dům vychladl
     lim = lambda v: max(-1.0, min(1.0, v or 0.0))  # noqa: E731
-    gain = -(lim(ch["e"]) + W_AN * lim(ch["an"]) + W_TUV * lim(ch["tuv"]) + W_PUMP * lim(ch["pump"]))
+    # rozhoduje horší z obou: ohřev přerušovaný zastavením kompresoru je jeden, ale startů stojí víc
+    cycles = max((v for v in (ch["an"], ch["starts"]) if v is not None), default=None)
+    gain = -(lim(ch["e"]) + W_AN * lim(cycles) + W_TUV * lim(ch["tuv"]) + W_PUMP * lim(ch["pump"]))
     better, worse = describe(ch, True), describe(ch, False)
     if not comfort:
         worse.append("v domě chladněji")

@@ -280,6 +280,15 @@ def test_an() -> None:
         assert [e["dur"] for e in t2.an_events] == [6], t2.an_events
         tr.advance(START + timedelta(hours=3))
         assert tr.an_run is None and tr.an_on is None and tr.an_events == []
+    # pomocník hlásí ohřev i při běhu čerpadla: nesmí se započítat a uložené slité ohřevy se opraví
+    tr = play(False, base + [(9, {"an": True}), (10, {"power": 100}), (16, {"power": 0}), (20, {}), (27, {"power": 100}), (33, {"power": 0}), (45, {})])
+    assert [e["dur"] for e in tr.an_events] == [6, 6], tr.an_events
+    d = json.loads(json.dumps(tr.to_dict()))
+    k, h = next((k, h) for k, h in d["hours"].items() if h["heat_s"])
+    h.update(an_starts=1, an_s=2400.0, an_run_s=2400.0)
+    t4 = Tracker(TZ)
+    t4.load(d)
+    assert t4.hours[k]["an_starts"] == 2 and t4.hours[k]["an_s"] == 720 and t4.an_events == [], t4.hours[k]
     # data z verze bez ohřevu AN se doplní z běhů kompresoru
     old = tr.to_dict()
     old.pop("an")
@@ -359,10 +368,24 @@ def test_score() -> None:
            "below": 0.0, "dev": 0.0, "biv": 0.0}
     r = score.evaluate({**ref, "e_h": 14.4, "an": 45.0, "starts": 48.6}, ref, "hyst")   # o 10 % míň tepla, jinak stejné
     assert abs(r["changes"]["e"]) < 0.001 and abs(r["changes"]["an"]) < 0.001 and not r["accept"], r
-    r = score.evaluate({**ref, "e_h": 10.0, "cop": 4.2, "an": 20.0}, ref, "cap")
+    r = score.evaluate({**ref, "e_h": 10.0, "cop": 4.2, "an": 20.0, "starts": 24.0}, ref, "hyst")
     assert r["short"] and not r["accept"], r
-    r = score.evaluate({**ref, "cop": 4.0, "an": 25.0}, ref, "hyst")
+    r = score.evaluate({**ref, "cop": 4.0, "an": 25.0, "starts": 27.0}, ref, "hyst")
     assert r["accept"] and abs(r["gain"] - 0.10) < 0.001, r
+    # ohřevů AN ubylo, ale startů kompresoru ne → bez bodů
+    r = score.evaluate({**ref, "an": 25.0}, ref, "hyst")
+    assert not r["accept"] and abs(r["gain"]) < 0.001, r
+    # omezený výkon: TČ hlásí polovinu, teplo je ale stejné → žádná falešná úspora ani „málo tepla“
+    full, half = {**ref, "cap": 0.0}, {**ref, "cap": 1.0, "e_h": 8.0, "an": 40.0, "starts": 43.2}
+    r = score.evaluate(half, full, "cap")
+    assert not r["short"] and abs(r["changes"]["e"]) < 0.001 and abs(r["changes"]["an"] + 0.2) < 0.001 and r["accept"], r
+    assert abs(score.changes(half, full)["e"]) < 0.001
+    r = score.evaluate({**half, "real": True}, {**full, "real": True}, "cap")      # s elektroměrem se teplo počítá dál
+    assert r["short"], r
+    # tepleji: topení startuje úměrně méně, TUV stejně → žádná změna
+    a = {**ref, "dd": 20.0, "starts_h": 10.0, "starts_d": 4.0, "starts": 14.0}
+    b = {**ref, "dd": 16.0, "starts_h": 8.0, "starts_d": 4.0, "starts": 12.0}
+    assert abs(score.changes(b, a)["starts"]) < 1e-9
     opt = Optimizer({"mode": "auto"}, TZ)
     opt.st["phase"], opt.st["kept"] = "curve", ["hyst"]
     opt.st["levers"]["hyst"].update(value=2, status="accepted")

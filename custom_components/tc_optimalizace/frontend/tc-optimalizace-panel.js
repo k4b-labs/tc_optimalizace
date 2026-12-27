@@ -231,7 +231,8 @@ const repHead = (r) => {
 };
 const repNotes = (r) => [
   r.stage === "final" ? "„Po“ jsou celé dny od nalezení nejlepšího nastavení." : "Hledání nejlepšího nastavení ještě běží. „Po“ je posledních 14 dní včetně zkoušek, výsledek je průběžný.",
-  `Porovnávají se jen dny s podobnou venkovní teplotou: ${r.base.used} z ${r.base.n} dní před a ${r.after.used} z ${r.after.n} dní po. Topení, starty a spotřeba jsou přepočtené na stejné počasí (denostupně).`,
+  `Porovnávají se jen dny s podobnou venkovní teplotou: ${r.base.used} z ${r.base.n} dní před a ${r.after.used} z ${r.after.n} dní po. Topení, starty a spotřeba jsou přepočtené na stejné počasí (denostupně), ohřevy TUV a starty s nimi ne.`,
+  ...(r.guess ? ["Část dní běžela s omezeným výkonem. TČ pak hlásí nižší výkon v %, než odpovídá skutečnému teplu, proto se počítá se stejnou potřebou tepla jako před změnou a tyto dny v grafu spotřeby chybí."] : []),
   "Rozmezí ± je 95% interval spolehlivosti z rozdílů mezi dny. Rozdíl, který je menší než toto rozmezí, může být náhoda a je šedý.",
   r.real ? "Spotřeba je změřená elektroměrem na tepelném čerpadle." : "Spotřeba a COP jsou ODHAD z výkonu kompresoru a technického listu (±20–30 %), nejsou změřené elektroměrem. Počty startů, délky běhu a teploty jsou změřené.",
   "Výsledek platí pro tento dům. Vliv mělo i chování obyvatel, slunce a vítr, které se nepřepočítávají.",

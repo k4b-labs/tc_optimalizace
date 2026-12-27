@@ -20,6 +20,7 @@ BELOW_K = 0.25             # "pod požadovanou" = o víc než 0,25 °C níž
 OVER_K = 0.35
 AN_MERGE_S = 60            # kratší přestávka ohřev AN nepřeruší, kratší ohřev se nepočítá
 AN_EVENTS = 300
+AN_WRONG_S = 120           # o tolik sekund za hodinu smí ohřev AN přesáhnout běh kompresoru a elektrokotle
 TUV_MERGE_S = 600          # kratší přerušení ohřevu TUV = pořád jeden ohřev (stejně jako dhw.py)
 
 
@@ -153,9 +154,14 @@ class Tracker:
                          an_run_s=b.get("run_h_s", 0.0), tuv_starts=b.get("starts_d", 0))
             for k, v in new_bucket().items():
                 b.setdefault(k, v)
+        # pomocník AN hlásil ohřev, i když kompresor ani elektrokotel neběžely: slité ohřevy nahradit běhy kompresoru
+        wrong = {k for k, b in self.hours.items() if b["an_s"] - b["heat_s"] - b["biv_h_s"] > AN_WRONG_S}
+        for k in wrong:
+            b = self.hours[k]
+            b.update(an_starts=b["starts_h"], an_s=b["heat_s"] + b["biv_h_s"], an_run_s=b["run_h_s"])
         a = d.get("an") or {}
         self.an_on, self.an_run = a.get("on"), a.get("run")
-        self.an_events = a.get("events", [])
+        self.an_events = [e for e in a.get("events", []) if self.hkey(datetime.fromisoformat(e["t0"])) not in wrong]
         self.an_prev_end, self.an_back, self.an_dhw = a.get("prev_end"), a.get("back"), a.get("dhw", False)
         self.dhw_end = a.get("dhw_end")
         r = d.get("run")
@@ -229,14 +235,13 @@ class Tracker:
 
     # ------------------------------------------------------------ ohřev akumulační nádrže
     def _an_now(self) -> bool | None:
-        """Běží ohřev AN? Podle pomocníka, bez něj stejným výpočtem. None = chybí data z TČ
-        (pomocník při výpadku hlásí vypnuto, proto se výkon a TUV kontrolují vždy)."""
+        """Běží ohřev AN? Pomocník to může jen upřesnit: bez běžícího kompresoru nebo elektrokotle a při ohřevu TUV
+        se AN neohřívá, i kdyby hlásil zapnuto. None = chybí data z TČ."""
         c = self.cur
         if c.get("power") is None or c.get("dhw") is None:
             return None
-        if c.get("an") is not None:
-            return bool(c["an"])
-        return not c["dhw"] and bool(c["power"] > ON_PCT or c.get("biv") or c.get("biv2"))
+        runs = not c["dhw"] and bool(c["power"] > ON_PCT or c.get("biv") or c.get("biv2"))
+        return runs and (c.get("an") is None or bool(c["an"]))
 
     def _an_update(self, ts: datetime) -> None:
         if self.cur.get("dhw"):
