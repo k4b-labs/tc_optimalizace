@@ -165,11 +165,15 @@ searching again. The current setting stays in use meanwhile. It is also checked 
 ## How changes are evaluated
 
 - **One thing at a time.** Days with the change alternate with days without it. For DHW they alternate in three-day blocks and the first day is not counted.
-- **Same weather.** Consumption and starts are converted to heating degree days. For heating changes the same amount of delivered heat is
+- **Same weather.** Consumption is converted to heating degree days, starts by how their number changes with the outdoor temperature in
+  your house (degree days until enough days are measured). Starts that heat DHW do not depend on the weather. For heating changes the same amount of delivered heat is
   compared, because the floor lends heat from one day to the next.
+- **Fair days.** Incomplete days, and idle hours at the start of a day while the house is still warm from the day before, are left out of heating tests.
+- **Limited power.** The HP then reports about half the power, but the tank heats almost as fast. Without an electricity meter the heat in
+  tests is therefore checked by how fast the tank warms up, so no false saving appears and a real lack of heat is noticed.
 - **Only relevant values count.** A DHW test, for example, is not judged by tank heatings.
 
-> **Score** = consumption saved + 1/5 of the drop in tank heatings + 1/10 of the drop in DHW heatings + 1/20 of the drop in floor pump starts
+> **Score** = consumption saved + 1/5 of the drop in tank heatings (or in HP starts for heating, whichever is worse) + 1/10 of the drop in DHW heatings + 1/20 of the drop in floor pump starts
 >
 > Example: consumption −2 % and tank heatings −30 % give 2 + 6 = **8 %**.
 
@@ -513,11 +517,15 @@ Znovu ho prověří také po 45 dnech. Pro porovnání je potřeba aspoň 12 top
 ## Jak se změny vyhodnocují
 
 - **Vždy jen jedna věc.** Dny se změnou se střídají se dny bez ní. U TUV se střídají po třech dnech a první den se nepočítá.
-- **Stejné počasí.** Spotřeba a starty se přepočítají na denostupně. U úprav topení se porovnává stejné množství dodaného tepla,
+- **Stejné počasí.** Spotřeba se přepočítá na denostupně, starty podle toho, jak se jejich počet ve vašem domě mění s venkovní teplotou
+  (než se naměří dost dní, také na denostupně). Starty s ohřevem TUV na počasí nezávisí. U úprav topení se porovnává stejné množství dodaného tepla,
   protože podlaha si teplo mezi dny půjčuje.
+- **Srovnatelné dny.** Do zkoušek topení se nepočítají neúplné dny ani stání na začátku dne, když je dům ještě vyhřátý z předchozího dne.
+- **Omezený výkon.** TČ pak hlásí asi poloviční výkon, ale nádrž ohřívá skoro stejně rychle. Bez elektroměru se proto teplo ve zkouškách
+  ověřuje podle toho, jak rychle se nádrž ohřívá. Nevychází tak falešná úspora a pozná se, když tepla opravdu chybí.
 - **Jen to, co změna může ovlivnit.** Zkouška TUV se třeba nehodnotí podle ohřevů nádrže.
 
-> **Skóre** = úspora spotřeby + pětina úbytku ohřevů AN + desetina úbytku ohřevů TUV + dvacetina úbytku startů čerpadla podlahy
+> **Skóre** = úspora spotřeby + pětina úbytku ohřevů AN (nebo startů TČ pro topení, podle toho, co vyjde hůř) + desetina úbytku ohřevů TUV + dvacetina úbytku startů čerpadla podlahy
 >
 > Příklad: spotřeba −2 % a ohřevy AN −30 % dají 2 + 6 = **8 %**.
 

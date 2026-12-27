@@ -73,6 +73,9 @@ BLOCK_LIM = {1: (60, 240), 2: (120, 480)}  # nejkratší a nejdelší stání po
 BLOCK_CUT = (0.25, 1.0)                 # o kolik se smí stání zkrátit podle toho, jak moc dům po blocích klesal
 BLOCK_MIN_OUT = -8.0                    # ve větším mrazu se neodkládá
 CURVE_REFIT = timedelta(days=7)
+EXP_DAY_H = 12                          # den zkoušky topení s méně hodinami se nepočítá (jen večer nebo ráno zkresluje)
+IDLE_H = 3                              # od tolika hodin stání ve vyhřátém domě na začátku dne se to stání vynechá
+WX_DAYS = 60                            # z kolika dní se bere vliv venkovní teploty na počet startů
 SUMMER_REFIT = timedelta(days=14)
 SUMMER_MIN = 12.0                      # letní režim nikdy pod 12 °C
 SUMMER_GUARD = timedelta(hours=2)
@@ -170,6 +173,7 @@ class Optimizer:
         self.tz = tz
         self.mode = self.cfg.get("mode", MODE_MEASURE)
         self.st = default_state()
+        self.wx: dict | None = None          # vliv venkovní teploty na počty startů (score.weather)
         self.events: list[dict] = []       # nové záznamy pro HA (logbook, oznámení)
         self.status_text = ""
 
@@ -1051,7 +1055,7 @@ class Optimizer:
             s["ref"] = ref
         prev = next((p for p in reversed(self.st["steps"][:-1]) if p.get("m")), None)
         if m and prev:
-            ch = score.changes(m, prev["m"], same_heat=True)
+            ch = score.changes(m, prev["m"], same_heat=True, wx=self.wx)
             s["vs_prev"] = {"id": prev["id"], "better": score.describe(ch, True), "worse": score.describe(ch, False)}
 
     def _step_used(self, used: bool, note: str) -> None:
@@ -1063,7 +1067,7 @@ class Optimizer:
         e = self.st["exp"]
         if not e:
             return None
-        s = summarize(tr.profile_bucket(f"{e['lever']}_test", datetime.fromisoformat(e["start"]), now))
+        s = self._exp_arm(now, tr, "test")
         return score.metrics(s) if s["hours"] >= 6 else None
 
     @staticmethod
@@ -1086,14 +1090,39 @@ class Optimizer:
 
     def _exp_se(self, now: datetime, tr: Tracker, start: datetime, lever: str) -> float | None:
         """Nejistota výsledku zkoušky z dvojic po sobě jdoucích dnů se změnou a bez ní."""
-        arms: dict[str, dict[str, dict]] = {"test": {}, "ctrl": {}}
+        full = [[b for _, b in sorted(days.items()) if b["s"] >= 6 * 3600] for days in self._exp_days(now, tr, start, lever).values()]
+        return score.uncertainty(list(zip(*full)), lever, self.wx)
+
+    def _exp_days(self, now: datetime, tr: Tracker, start: datetime, lever: str) -> dict[str, dict[str, dict]]:
+        """Dny zkoušky, které se hodnotí: {"test": {den: kbelík}, "ctrl": ...}. U topení se vynechají neúplné dny, a kde
+        stání nezpůsobuje sama úprava, i stání na začátku dne ve vyhřátém domě: teplo je z předchozího dne, z druhé strany zkoušky."""
+        arms: dict[str, dict[str, list[str]]] = {"test": {}, "ctrl": {}}
         for k in tr.hour_keys(start, now):
-            b = tr.hours[k]
             for a, days in arms.items():
-                if tr.in_profile(f"{lever}_{a}", k, b):
-                    days[k[:10]] = merge(days.get(k[:10], new_bucket()), b)
-        full = [[b for _, b in sorted(days.items()) if b["s"] >= 6 * 3600] for days in arms.values()]
-        return score.uncertainty(list(zip(*full)), lever)
+                if tr.in_profile(f"{lever}_{a}", k, tr.hours[k]):
+                    days.setdefault(k[:10], []).append(k)
+        if lever in score.HEAT_LEVERS:
+            def used(keys: list[str]) -> list[str]:
+                n = tr.idle_start(keys) if lever in ("cap", "hyst") else 0
+                return keys[n:] if n >= IDLE_H else keys
+            arms = {a: {d: used(keys) for d, keys in days.items()
+                        if sum(tr.hours[k]["s"] for k in keys) >= EXP_DAY_H * 3600} for a, days in arms.items()}
+        return {a: {d: tr.agg_hours(keys) for d, keys in days.items() if keys} for a, days in arms.items()}
+
+    def _exp_arm(self, now: datetime, tr: Tracker, arm: str) -> dict:
+        """Součet hodnocených dnů zkoušky se změnou (test) nebo bez ní (ctrl)."""
+        e, out = self.st["exp"], new_bucket()
+        for b in self._exp_days(now, tr, datetime.fromisoformat(e["start"]), e["lever"])[arm].values():
+            out = merge(out, b)
+        return summarize(out)
+
+    def _weather(self, now: datetime, tr: Tracker) -> dict:
+        """Vliv venkovní teploty na počty startů z posledních topných dní se stejným nastavením."""
+        since, today, groups = self.ldate(now - timedelta(days=WX_DAYS)), self.ldate(now), {}
+        for d, b in tr.day_buckets().items():
+            if since <= d < today and b["s"] >= 20 * 3600 and b["dd"] >= 3 and b["prof"]:
+                groups.setdefault(max(b["prof"], key=b["prof"].get), []).append(b)
+        return score.weather(list(groups.values()))
 
     def _next_phase(self, now: datetime) -> None:
         self.st["exp"] = None
@@ -1264,8 +1293,7 @@ class Optimizer:
                               f"{self.cap_min_out():.0f} °C, zkusí se, až se oteplí", "experiment")
                 self._next_phase(now)
                 return
-        t = summarize(tr.profile_bucket(f"{lever}_test", start, now))
-        c = summarize(tr.profile_bucket(f"{lever}_ctrl", start, now))
+        t, c = self._exp_arm(now, tr, "test"), self._exp_arm(now, tr, "ctrl")
         need = self.c(CONF_EXP_HOURS)
         timeout = now - start > timedelta(days=EXP_MAX_DAYS)
         if lever == "dhw" and self._exp_day(now) % DHW_BLOCK and not timeout:
@@ -1276,7 +1304,8 @@ class Optimizer:
         if not enough(min(need, 48)) and not timeout:
             return
         m, ref = score.metrics(t), score.metrics(c)
-        res = score.evaluate(m, ref, lever)
+        self.wx = self._weather(now, tr)
+        res = score.evaluate(m, ref, lever, self.wx)
         # rozhodnout, až když je výsledek zřetelně větší než náhodné rozdíly mezi dny; nejdéle 2× plánovaná doba
         se = res["se"] = self._exp_se(now, tr, start, lever)
         g, last = res["gain"], enough(2 * need) or timeout
@@ -1341,7 +1370,8 @@ class Optimizer:
         s = self._step_running("water")
         if s and s["key"] == name:                       # vyhodnotit předchozí snížení teploty vody
             good = comfort_ok and not at_limit
-            res = score.evaluate(m, s["ref"]) if s["ref"] else None
+            self.wx = self._weather(now, tr)
+            res = score.evaluate(m, s["ref"], wx=self.wx) if s["ref"] else None
             if res and good:                             # o chlad jde až pod hranicí, která se tu hlídá
                 res["worse"] = [x for x in res["worse"] if x != "v domě chladněji"]
                 res["reason"] = res["reason"].replace(", v domě chladněji", "").replace("; horší: v domě chladněji", "")
@@ -1877,7 +1907,7 @@ class Optimizer:
             add(f"Měří, jak TČ běží bez zásahů: {n} z {days:.0f} celých dní. S tímto stavem se pak porovnává každá změna.")
             add("Potom navrhne změřit odezvu domu a začne zkoušet úpravy jednu po druhé.")
         elif e:
-            hrs = [summarize(tr.profile_bucket(f"{e['lever']}_{a}", datetime.fromisoformat(e["start"]), now))["hours"] for a in ("test", "ctrl")]
+            hrs = [self._exp_arm(now, tr, a)["hours"] for a in ("test", "ctrl")]
             out["frac"] = min(1.0, min(hrs) / need)
             add(f"Zkouší změnu: {lever_label(e['lever'], e.get('value', 1))}. Dnes je den "
                 f"{'se změnou' if self.exp_arm(now) == 'test' else 'bez změny'}.")

@@ -1,6 +1,6 @@
 """Hlídání po nalezení nejlepšího nastavení: není provoz v posledních dnech horší než v prvních dnech s ním?
 
-Porovnávají se jen dny s podobnou venkovní teplotou, přepočtené na denostupně. Zhoršení musí být znatelné, větší než
+Porovnávají se jen dny s podobnou venkovní teplotou, přepočtené na stejné počasí. Zhoršení musí být znatelné, větší než
 náhodné rozdíly mezi dny a musí se potvrdit i další den. Ohřev TUV se hodnotí zvlášť, protože záleží na odběru vody.
 """
 from __future__ import annotations
@@ -8,7 +8,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from .report import MIN_DD, MIN_HOURS, OUT_TOL, _metrics, _merge, _with_ci
-from .score import pct
+from .score import pct, weather
 from .tracker import Tracker
 
 RECENT = 7              # posledních topných dní, které se posuzují
@@ -40,7 +40,7 @@ def compare(tr: Tracker, since: str, now: datetime) -> dict:
         return out
     if not all(b["er_n"] > 0.9 * b["s"] for b in new + ref):       # měřák jen v části dní: porovnat odhad s odhadem
         new, ref = ([{**b, "er_n": 0.0} for b in g] for g in (new, ref))
-    ch, m, r = _with_ci(ref, new), _metrics(_merge(new)), _metrics(_merge(ref))
+    ch, m, r = _with_ci(ref, new, weather([ref, new])), _metrics(_merge(new)), _metrics(_merge(ref))
     out.update(ok=True, **{k: ch[k]["v"] for k in ("e", "an", "tuv")})
     more = lambda k: (m[k] or 0) - (r[k] or 0)  # noqa: E731
     bad = lambda k, lim: ch[k]["sure"] and ch[k]["v"] >= lim  # noqa: E731

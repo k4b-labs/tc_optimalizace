@@ -1,6 +1,7 @@
 """Hodnocení změn: převod měření na srovnatelné ukazatele, celkové skóre a slovní porovnání."""
 from __future__ import annotations
 
+from math import exp
 from typing import Any
 
 from .tracker import merge, new_bucket, summarize
@@ -30,6 +31,7 @@ def metrics(s: dict) -> dict[str, Any]:
         "an": s["an_per_day"], "an_run": s["an_run_avg"], "an_h": None if s["an_frac"] is None else s["an_frac"] * 24,
         "tuv": day(s["tuv_starts"]), "starts": day(s["starts_h"] + s["starts_d"]),
         "starts_h": day(s["starts_h"]), "starts_d": day(s["starts_d"]), "cap": s["cap_frac"], "real": s["real"],
+        "pct": s["pct_avg"], "rate": s["an_rate"],
         "e": day(s["e_tot"]), "e_h": day(s["e_h"]), "e_d": day(s["e_d"]), "cop": s["cop_h"],
         "pump": day(s["pump_starts"]), "pump_h": None if s["pump_duty"] is None else s["pump_duty"] * 24,
         "circ": day(s["circ_h"]), "biv": day(s["biv_h_min"]), "tank": s["tank_mean"],
@@ -49,20 +51,64 @@ SCOPE = {"dhw": ("e", "tuv"), "hyst": ("e", "an", "starts", "pump"), "pump": ("e
 HEAT_LEVERS = ("hyst", "pump", "cap", "block")
 
 
+WX = {"an": "an_starts", "starts_h": "starts_h", "pump": "pump_starts"}
+WX_DAYS, WX_SPREAD, WX_MAX = 5, 10.0, 0.25     # nejméně volných dní, rozptyl teplot (součet čtverců, °C²), největší změna na °C
+
+
+def weather(groups: list[list[dict]]) -> dict[str, float | None]:
+    """O kolik (relativně na 1 °C venku) se v tomto domě mění počet ohřevů AN, startů a spuštění čerpadla. Počty nejsou
+    úměrné denostupňům: při mírnějším počasí TČ často startuje víc. groups = celé dny se stejným nastavením, sklon se
+    počítá jen uvnitř skupin, aby se do něj nepletl vliv změny. None = málo dat, použijí se denostupně."""
+    gs = [g for g in ([b for b in g if b["out_n"] and b["s"]] for g in groups) if len(g) > 1]
+    out: dict[str, float | None] = {}
+    for key, src in WX.items():
+        xx = xy = 0.0
+        free = 0
+        for g in gs:
+            t = [b["out_sum"] / b["out_n"] for b in g]
+            y = [b[src] * 86400 / b["s"] for b in g]
+            tm, ym = sum(t) / len(t), sum(y) / len(y)
+            if not ym:
+                continue
+            free += len(g) - 1
+            xx += sum((a - tm) ** 2 for a in t)
+            xy += sum((a - tm) * (v / ym - 1) for a, v in zip(t, y))
+        out[key] = max(-WX_MAX, min(WX_MAX, xy / xx)) if free >= WX_DAYS and xx >= WX_SPREAD else None
+    return out
+
+
+def at_weather(x: dict, other: dict, key: str, wx: dict | None) -> float | None:
+    """Hodnota období x (za den) přepočtená na počasí uprostřed mezi oběma obdobími."""
+    v, k = x.get(key), (wx or {}).get(key)
+    if v is None or not x.get("dd"):
+        return None
+    if k is None or x.get("out") is None or other.get("out") is None:
+        return v / x["dd"] * (x["dd"] + other["dd"]) / 2
+    return v * exp(k * (other["out"] - x["out"]) / 2)
+
+
 def blind(m: dict, ref: dict) -> bool:
     """Teplo a spotřeba z odhadu se nedají porovnat: jen v jednom období byl omezený výkon. TČ pak hlásí asi poloviční
-    výkon v %, ale nádrž ohřívá skoro stejně rychle, takže odhad by ukázal úsporu, která není."""
+    výkon v %, ale nádrž ohřívá skoro stejně rychle, takže odhad by ukázal úsporu, která není. Kolik tepla opravdu dodalo, viz heat_ratio()."""
     return not (m.get("real") and ref.get("real")) and abs((m.get("cap") or 0) - (ref.get("cap") or 0)) > CAP_DIFF
 
 
 def heat_ratio(m: dict, ref: dict) -> float | None:
-    """Kolik tepla na stejné počasí dodalo TČ v m proti ref."""
+    """Kolik tepla na stejné počasí dodalo TČ v m proti ref. Když byl jen v jednom období omezený výkon, opraví se odhad
+    podle toho, jak rychle se skutečně ohřívala nádrž; bez toho údaje None."""
+    fix = 1.0
+    if blind(m, ref):
+        if not all((x.get("pct") or 0) > 0 and (x.get("rate") or 0) > 0 for x in (m, ref)):
+            return None
+        said, seen = m["pct"] / ref["pct"], m["rate"] / ref["rate"]
+        fix = max(min(said, 1.0), min(max(said, 1.0), seen)) / said
     q = [(x["e_h"] or 0) * (x["cop"] or 0) / x["dd"] if (x.get("dd") or 0) >= 0.5 else 0 for x in (m, ref)]
-    return q[0] / q[1] if q[0] and q[1] else None
+    return q[0] / q[1] * fix if q[0] and q[1] else None
 
 
-def changes(m: dict, ref: dict, lever: str | None = None, same_heat: bool = False) -> dict[str, float | None]:
-    """Relativní změny m proti ref přepočtené na stejné počasí (denostupně); TUV na počasí nezávisí.
+def changes(m: dict, ref: dict, lever: str | None = None, same_heat: bool = False,
+            wx: dict | None = None) -> dict[str, float | None]:
+    """Relativní změny m proti ref přepočtené na stejné počasí (teplo na denostupně, počty podle wx z weather()); TUV na počasí nezávisí.
     Zkoušky topení (lever) střídají dny a podlaha si mezi nimi teplo půjčuje, proto se u nich porovnává
     stejné množství dodaného tepla: spotřeba podle COP, ohřevy a starty na kWh tepla. Když teplo nejde odhadnout (blind),
     bere se v obou obdobích stejné. U zkoušek topení se počítají jen starty pro topení."""
@@ -70,7 +116,7 @@ def changes(m: dict, ref: dict, lever: str | None = None, same_heat: bool = Fals
     if not d1 or not d0 or d1 < 0.5 or d0 < 0.5:
         return {k: None for k, _, _ in CHANGES}
     guess = blind(m, ref)
-    r = heat_ratio(m, ref) if (lever in HEAT_LEVERS or same_heat) and not guess else None
+    r = heat_ratio(m, ref) if lever in HEAT_LEVERS or same_heat else None
     dd = (d1 + d0) / 2
     heat = lambda x: (x["e_h"] or 0) / x["dd"] * dd  # noqa: E731
     tuv = lambda x: x["e_d"] or 0  # noqa: E731
@@ -84,21 +130,21 @@ def changes(m: dict, ref: dict, lever: str | None = None, same_heat: bool = Fals
         de = (heat(ref) * ref["cop"] / m["cop"] + (tuv(m) if same_heat else tuv(ref))) / total - 1
     else:
         de = (heat(m) + tuv(m)) / total - 1 if total else None
-    per = lambda k: _rel(None if m.get(k) is None else m[k] / d1, None if ref.get(k) is None else ref[k] / d0)  # noqa: E731
+    per = lambda k: _rel(at_weather(m, ref, k, wx), at_weather(ref, m, k, wx))  # noqa: E731
     an = per("an")
     if m.get("starts_h") is None or ref.get("starts_h") is None:       # uložené výsledky starších verzí
         starts = per("starts")
         starts = None if starts is None else (1 + starts) / (r or 1) - 1
     else:
         # na počasí závisí jen starty pro topení, starty s ohřevem TUV ne
-        total_s = lambda x, q: x["starts_h"] / x["dd"] * dd / q + (0 if lever else x["starts_d"])  # noqa: E731
-        starts = _rel(total_s(m, r or 1), total_s(ref, 1))
+        total_s = lambda x, o, q: at_weather(x, o, "starts_h", wx) / q + (0 if lever else x["starts_d"])  # noqa: E731
+        starts = _rel(total_s(m, ref, r or 1), total_s(ref, m, 1))
     out = {"e": de, "an": None if an is None else (1 + an) / (r or 1) - 1, "tuv": _rel(m.get("tuv"), ref.get("tuv")),
            "starts": starts, "pump": per("pump")}
     return {k: v if k in SCOPE.get(lever or "", out) else None for k, v in out.items()}
 
 
-def uncertainty(pairs: list[tuple[dict, dict]], lever: str) -> float | None:
+def uncertainty(pairs: list[tuple[dict, dict]], lever: str, wx: dict | None = None) -> float | None:
     """Nejistota skóre (směrodatná chyba) z rozdílů mezi dny: skóre se přepočítá pokaždé bez jedné dvojice dnů.
     pairs = [(den se změnou, den bez ní)] jako kbelíky z trackeru."""
     n = len(pairs)
@@ -110,7 +156,7 @@ def uncertainty(pairs: list[tuple[dict, dict]], lever: str) -> float | None:
         for j, (x, y) in enumerate(pairs):
             if j != i:
                 a, b = merge(a, x), merge(b, y)
-        v = evaluate(metrics(summarize(a)), metrics(summarize(b)), lever)["gain"]
+        v = evaluate(metrics(summarize(a)), metrics(summarize(b)), lever, wx)["gain"]
         if v is None:
             return None
         g.append(v)
@@ -132,15 +178,15 @@ def describe(ch: dict, lower: bool) -> list[str]:
     return out
 
 
-def evaluate(m: dict, ref: dict, lever: str | None = None) -> dict[str, Any]:
+def evaluate(m: dict, ref: dict, lever: str | None = None, wx: dict | None = None) -> dict[str, Any]:
     """Porovná období se změnou (m) a bez ní (ref): skóre, pohodlí, co je lepší a horší, jestli změnu nechat."""
-    ch = changes(m, ref, lever)
+    ch = changes(m, ref, lever, wx=wx)
     if ch["e"] is None or ch["an"] is None and lever != "dhw":
         return {"accept": False, "gain": None, "changes": ch, "better": [], "worse": [], "comfort": True,
                 "reason": "málo dat (chybí topná sezóna)"}
     comfort = (m["below"] or 0) <= (ref["below"] or 0) + COMFORT_BELOW and (m["dev"] or 0) >= (ref["dev"] or 0) - COMFORT_DEV
     biv = (m["biv"] or 0) <= (ref["biv"] or 0) + 10
-    heat = heat_ratio(m, ref) if lever in HEAT_LEVERS and not blind(m, ref) else None
+    heat = heat_ratio(m, ref) if lever in HEAT_LEVERS else None
     short = heat is not None and heat < MIN_HEAT         # při trvalém používání by dům vychladl
     lim = lambda v: max(-1.0, min(1.0, v or 0.0))  # noqa: E731
     # rozhoduje horší z obou: ohřev přerušovaný zastavením kompresoru je jeden, ale startů stojí víc

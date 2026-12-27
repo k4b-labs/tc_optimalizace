@@ -38,6 +38,7 @@ def new_bucket() -> dict[str, Any]:
         "q_h": 0.0, "q_d": 0.0, "e_h": 0.0, "e_d": 0.0, "e_biv_h": 0.0, "e_biv_d": 0.0,
         "er_h": 0.0, "er_d": 0.0, "er_n": 0.0,
         "an_n": 0.0, "an_s": 0.0, "an_starts": 0, "an_run_s": 0.0,   # ohřev akumulační nádrže
+        "an_rise": 0.0, "an_rise_s": 0.0,        # o kolik °C a za jak dlouho se nádrž při ohřevech ohřála
         "tuv_starts": 0, "circ_s": 0.0,
         "prof": {},
     }
@@ -96,6 +97,7 @@ def summarize(b: dict) -> dict[str, Any]:
         "an_h": b["an_s"] / 3600, "an_frac": _div(b["an_s"], b["an_n"]), "an_starts": b["an_starts"],
         "tuv_starts": b["tuv_starts"], "circ_h": b["circ_s"] / 3600,
         "an_per_day": _div(b["an_starts"] * 86400, b["an_n"]),
+        "an_rate": _div(b["an_rise"] * 60, b["an_rise_s"]),
         "an_run_avg": _div(b["an_run_s"] / 60, b["an_starts"]),
         "an_per_dd": _div(b["an_starts"], dd) if dd >= 0.5 else None,
         "real": bool(b["er_n"] > 0.9 * b["s"] and b["s"]),
@@ -148,6 +150,7 @@ class Tracker:
         self.hours = d.get("hours", {})
         self.days = d.get("days", {})
         self.totals = d.get("totals", self.totals)
+        old = {k for k, b in self.hours.items() if "an_rise" not in b}      # rychlost ohřevu starší verze neukládaly
         for b in list(self.hours.values()) + list(self.days.values()):
             if "an_n" not in b:                 # data ze starší verze: ohřev AN ≈ běh kompresoru mimo TUV
                 b.update(an_n=b.get("s", 0.0), an_s=b.get("heat_s", 0.0), an_starts=b.get("starts_h", 0),
@@ -162,6 +165,10 @@ class Tracker:
         a = d.get("an") or {}
         self.an_on, self.an_run = a.get("on"), a.get("run")
         self.an_events = [e for e in a.get("events", []) if self.hkey(datetime.fromisoformat(e["t0"])) not in wrong]
+        for e in self.an_events:
+            k = self.hkey(datetime.fromisoformat(e["t0"]))
+            if k in old:
+                self._rise(self.hours[k], e.get("tank0"), e.get("tank1"), e["dur"] * 60)
         self.an_prev_end, self.an_back, self.an_dhw = a.get("prev_end"), a.get("back"), a.get("dhw", False)
         self.dhw_end = a.get("dhw_end")
         r = d.get("run")
@@ -269,6 +276,12 @@ class Tracker:
         elif self.an_run and not self.an_run["off"]:
             self.an_run.update(off=ts.isoformat(), lost=new is None, tank1=c.get("tank"), target1=c.get("target"))
 
+    @staticmethod
+    def _rise(b: dict, t0: float | None, t1: float | None, dur: float) -> None:
+        if t0 is not None and t1 is not None:
+            b["an_rise"] += t1 - t0
+            b["an_rise_s"] += dur
+
     def _an_finish(self) -> None:
         r, self.an_run = self.an_run, None
         if r["lost"]:                           # konec neznámý (výpadek dat)
@@ -283,6 +296,7 @@ class Tracker:
         b = self.bucket(r["hk"])
         b["an_starts"] += 1
         b["an_run_s"] += dur
+        self._rise(b, r.get("tank0"), r.get("tank1"), dur)
         self.an_events = (self.an_events + [{
             "t0": r["t0"], "dur": dur / 60, **{k: r.get(k) for k in ("gap", "tank0", "tank1", "target0", "target1", "out", "biv_s")},
         }])[-AN_EVENTS:]
@@ -447,6 +461,15 @@ class Tracker:
     def window(self, start: datetime, end: datetime, pred: Callable[[str, dict], bool] | None = None) -> dict:
         keys = [k for k in self.hour_keys(start, end) if pred is None or pred(k, self.hours[k])]
         return self.agg_hours(keys)
+
+    def idle_start(self, keys: list[str]) -> int:
+        """Kolik hodin od začátku se v domě vyhřátém na požadovanou teplotu netopilo (ani ohřev AN, ani čerpadlo podlahy)."""
+        n = 0
+        for b in (self.hours[k] for k in keys):
+            if b["an_s"] or b["pump_s"] or not b["sp_n"] or b["dev_sum"] < 0:
+                break
+            n += 1
+        return n
 
     def last_hours(self, now: datetime, n: int) -> dict:
         return self.window(now - timedelta(hours=n - 1), now)

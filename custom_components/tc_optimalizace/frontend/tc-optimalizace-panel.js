@@ -83,14 +83,33 @@ const GROUPS = [
     ["Venkovní teplota (průměr)", "out", 1, "°C", 0, false],
   ]],
 ];
-// změna proti výchozímu stavu; hodnoty závislé na počasí se dělí denostupni
+// změna proti výchozímu stavu; teplo a doby se dělí denostupni, počty startů se přepočtou podle toho, jak se v tomto domě
+// mění s venkovní teplotou (d.wx, stejně jako score.py)
+let WX = null;
+const atWeather = (x, o, key) => (WX?.[key] == null || x.out == null || o.out == null ? (x[key] / x.dd) * ((x.dd + o.dd) / 2) : x[key] * Math.exp((WX[key] * (o.out - x.out)) / 2));
 const relChange = (m, b, key, weather, step) => {
   if (!m || !b || m[key] == null || !b[key]) return null;
   if (!weather) return m[key] / b[key] - 1;
   if (!(m.dd > 0.5) || !(b.dd > 0.5)) return null;
   // zkoušky topení střídají dny a podlaha si mezi nimi teplo půjčuje: porovnává se stejné množství dodaného tepla
-  const heat = (x) => (x.e_h || 0) * (x.cop || 0);
-  if (step && step.kind === "lever" && step.key !== "dhw" && key !== "pump" && key !== "pump_h" && key !== "biv" && heat(m) && heat(b)) {
+  const heat = (x) => (x.e_h || 0) * (x.cop || 0), test = step && step.kind === "lever" && step.key !== "dhw";
+  // jen v jednom období omezený výkon: teplo z výkonu v % odhadnout nejde, bere se stejné, u zkoušek podle ohřevu nádrže
+  const blind = !(m.real && b.real) && Math.abs((m.cap || 0) - (b.cap || 0)) > 0.1;
+  // skutečné teplo při omezeném výkonu podle rychlosti ohřevu nádrže (score.heat_ratio)
+  const said = m.pct / b.pct, seen = m.rate / b.rate, known = said > 0 && seen > 0;
+  const fix = !blind ? 1 : known ? Math.max(Math.min(said, 1), Math.min(Math.max(said, 1), seen)) / said : null;
+  const r = test && fix && heat(m) && heat(b) ? (heat(m) / m.dd / (heat(b) / b.dd)) * fix : 1;
+  if (key === "starts" && m.starts_h != null && b.starts_h != null) {
+    const d = test ? 0 : 1;
+    return (atWeather(m, b, "starts_h") / r + d * m.starts_d) / (atWeather(b, m, "starts_h") + d * b.starts_d) - 1;
+  }
+  if (key === "an" || key === "pump") return atWeather(m, b, key) / (key === "an" ? r : 1) / atWeather(b, m, key) - 1;
+  if (blind && (key === "e" || key === "e_h")) {
+    if (!m.cop || !b.cop) return null;
+    const td = (b.e_d || 0) * (!test && m.tuv && b.tuv ? m.tuv / b.tuv : 1);
+    return key === "e_h" ? b.cop / m.cop - 1 : (b.e_h * (b.cop / m.cop) + td) / (b.e_h + (b.e_d || 0)) - 1;
+  }
+  if (test && !blind && key !== "pump_h" && key !== "biv" && heat(m) && heat(b)) {
     if (key === "e_h") return b.cop / m.cop - 1;
     if (key === "e") return (b.e_h * (b.cop / m.cop) + (m.e_d || 0)) / (b.e_h + (b.e_d || 0)) - 1;
     return (m[key] / heat(m)) / (b[key] / heat(b)) - 1;
@@ -231,7 +250,7 @@ const repHead = (r) => {
 };
 const repNotes = (r) => [
   r.stage === "final" ? "„Po“ jsou celé dny od nalezení nejlepšího nastavení." : "Hledání nejlepšího nastavení ještě běží. „Po“ je posledních 14 dní včetně zkoušek, výsledek je průběžný.",
-  `Porovnávají se jen dny s podobnou venkovní teplotou: ${r.base.used} z ${r.base.n} dní před a ${r.after.used} z ${r.after.n} dní po. Topení, starty a spotřeba jsou přepočtené na stejné počasí (denostupně), ohřevy TUV a starty s nimi ne.`,
+  `Porovnávají se jen dny s podobnou venkovní teplotou: ${r.base.used} z ${r.base.n} dní před a ${r.after.used} z ${r.after.n} dní po. Topení, starty a spotřeba jsou přepočtené na stejné počasí (teplo na denostupně, počty podle toho, jak se ve vašem domě mění s venkovní teplotou), ohřevy TUV a starty s nimi ne.`,
   ...(r.guess ? ["Část dní běžela s omezeným výkonem. TČ pak hlásí nižší výkon v %, než odpovídá skutečnému teplu, proto se počítá se stejnou potřebou tepla jako před změnou a tyto dny v grafu spotřeby chybí."] : []),
   "Rozmezí ± je 95% interval spolehlivosti z rozdílů mezi dny. Rozdíl, který je menší než toto rozmezí, může být náhoda a je šedý.",
   r.real ? "Spotřeba je změřená elektroměrem na tepelném čerpadle." : "Spotřeba a COP jsou ODHAD z výkonu kompresoru a technického listu (±20–30 %), nejsou změřené elektroměrem. Počty startů, délky běhu a teploty jsou změřené.",
@@ -522,6 +541,7 @@ class TcOptimalizacePanel extends HTMLElement {
     if (!this._hass) return;
     try {
       this._data = await this._hass.callWS({ type: `${DOMAIN}/data` });
+      WX = this._data?.wx || null;
       this._err = null;
     } catch (e) {
       this._err = e.message || String(e);
@@ -556,6 +576,7 @@ class TcOptimalizacePanel extends HTMLElement {
     }
     try {
       this._data = await this._hass.callWS({ type: `${DOMAIN}/action`, action, ...extra });
+      WX = this._data?.wx || null;
     } catch (e) {
       this._render();
       this._ask("Akci se nepodařilo provést: " + (e.message || e), "OK");
@@ -770,7 +791,8 @@ class TcOptimalizacePanel extends HTMLElement {
       <div style="margin-top:12px"><button class="link" data-open="how">Jak se rozhoduje, co je lepší?</button>
       ${this._open.has("how") ? `<ul class="f" style="margin-top:8px">
         <li>Mění se vždy jen jedna věc. Dny se změnou se střídají se dny bez ní (u TUV po třech dnech, první se nepočítá), aby rozdíl nezpůsobilo počasí, a hodnotí se jen to, co daná změna může ovlivnit.</li>
-        <li>Spotřeba a počty ohřevů se přepočtou na denostupně (jak velký byl rozdíl mezi domem a venkem), takže teplý a studený den jdou porovnat.</li>
+        <li>Spotřeba se přepočte na denostupně (jak velký byl rozdíl mezi domem a venkem), počty ohřevů podle toho, jak se ve vašem domě mění s venkovní teplotou. Teplý a studený den tak jdou porovnat.</li>
+        <li>U zkoušek topení se nepočítají neúplné dny ani stání na začátku dne, když je dům ještě vyhřátý z předchozího dne.</li>
         <li>U úprav topení se porovnává stejné množství dodaného tepla, protože podlaha si teplo mezi dny půjčuje. Když TČ se změnou dodá výrazně méně tepla, změna neprojde.</li>
         <li>Skóre změny = úspora spotřeby + pětina úbytku ohřevů AN + desetina úbytku ohřevů TUV + dvacetina úbytku startů čerpadla podlahy. Příklad: spotřeba −2 % a ohřevy AN −30 % dají 2 + 6 = 8 %.</li>
         <li>U výsledku se počítá i nejistota z rozdílů mezi dny (±). Dokud změna není zřetelně větší než náhodné výkyvy, měří se dál.</li>

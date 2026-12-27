@@ -289,6 +289,13 @@ def test_an() -> None:
     t4 = Tracker(TZ)
     t4.load(d)
     assert t4.hours[k]["an_starts"] == 2 and t4.hours[k]["an_s"] == 720 and t4.an_events == [], t4.hours[k]
+    # rychlost ohřevu nádrže se u starších dat doplní z uložených ohřevů
+    d = json.loads(json.dumps(play(False, base + [(10, {"power": 100}), (16, {"tank": 30.0, "power": 0}), (20, {})]).to_dict()))
+    for h in d["hours"].values():
+        assert h.pop("an_rise") == 3 and h.pop("an_rise_s") == 360, h
+    t5 = Tracker(TZ)
+    t5.load(d)
+    assert summarize(next(iter(t5.hours.values())))["an_rate"] == 0.5, t5.hours
     # data z verze bez ohřevu AN se doplní z běhů kompresoru
     old = tr.to_dict()
     old.pop("an")
@@ -382,6 +389,11 @@ def test_score() -> None:
     assert abs(score.changes(half, full)["e"]) < 0.001
     r = score.evaluate({**half, "real": True}, {**full, "real": True}, "cap")      # s elektroměrem se teplo počítá dál
     assert r["short"], r
+    # rychlost ohřevu nádrže pozná, jestli tepla opravdu ubylo
+    full.update(pct=100.0, rate=0.6)
+    r = score.evaluate({**half, "pct": 50.0, "rate": 0.57}, full, "cap")
+    assert not r["short"] and abs(score.heat_ratio({**half, "pct": 50.0, "rate": 0.57}, full) - 0.95) < 0.001, r
+    assert score.evaluate({**half, "pct": 50.0, "rate": 0.25}, full, "cap")["short"]
     # tepleji: topení startuje úměrně méně, TUV stejně → žádná změna
     a = {**ref, "dd": 20.0, "starts_h": 10.0, "starts_d": 4.0, "starts": 14.0}
     b = {**ref, "dd": 16.0, "starts_h": 8.0, "starts_d": 4.0, "starts": 12.0}
@@ -401,6 +413,29 @@ def test_score() -> None:
         v.pop("value"), v.pop("trial")
     old.load(d)
     assert old.st["enabled"] and old.st["levers"]["hyst"]["value"] == 0
+    # počty startů podle venkovní teploty: +8 % na °C, jiné nastavení v druhé skupině sklon nezmění
+    from tco.tracker import new_bucket
+
+    def wday(out: float, n: float) -> dict:
+        return {**new_bucket(), "s": 86400.0, "out_n": 86400.0, "out_sum": out * 86400, "an_starts": n, "starts_h": n}
+    line = lambda o: 40 * (1 + 0.08 * (o - 3))  # noqa: E731
+    wx = score.weather([[wday(o, line(o)) for o in (0, 1, 2, 4, 5, 6)], [wday(o, 0.5 * line(o)) for o in (1, 5)]])
+    assert abs(wx["an"] - 0.08) < 0.002 and wx["pump"] is None, wx
+    assert score.weather([[wday(3, 40)] * 9])["an"] is None and score.weather([])["an"] is None
+    a, b = {**ref, "out": 1.0, "dd": 21.5, "an": line(1)}, {**ref, "out": 5.0, "dd": 17.5, "an": line(5)}
+    assert abs(score.changes(b, a, wx=wx)["an"]) < 0.02 < 0.5 < score.changes(b, a)["an"], score.changes(b, a, wx=wx)
+    # zkouška topení: den jen z večera a stání na začátku dne z tepla předchozího dne se nepočítají, stání během dne ano
+    tr, opt2 = Tracker(TZ), Optimizer({}, TZ)
+    t0 = datetime(2026, 12, 1, 0, 0, tzinfo=TZ)
+    opt2.st["exp"] = {"lever": "cap", "value": 1, "start": t0.isoformat(), "date": "2026-12-01"}
+    for h in range(96):
+        t, idle = t0 + timedelta(hours=h), 48 <= h < 54 or 80 <= h < 86
+        if h < 17:
+            continue
+        tr.hours[tr.hkey(t)] = {**new_bucket(), "s": 3600.0, "prof": {f"cap_{'ctrl' if h // 24 % 2 else 'test'}": 3600.0}, "sp_n": 3600.0,
+                                "dev_sum": 360.0, "an_s": 0.0 if idle else 900.0, "pump_s": 0.0 if idle else 1800.0}
+    got = {a: {d: b["s"] / 3600 for d, b in x.items()} for a, x in opt2._exp_days(t0 + timedelta(hours=95), tr, t0, "cap").items()}
+    assert got == {"test": {"2026-12-03": 18.0}, "ctrl": {"2026-12-02": 24.0, "2026-12-04": 24.0}}, got
     print("[10] Skóre, půjčené teplo, návrat úpravy, starší stav  OK")
 
 
@@ -786,12 +821,12 @@ def main() -> None:
         seen["lo"].append(house.w_lo)
     hot = House(swing=8.0)
     hot.w_hi, hot.w_lo = 44.0, 30.0              # zbytečně teplá voda, je co ladit
-    opt, tr, h, st = run(125, "auto", hot, on_day=watch)
+    opt, tr, h, st = run(135, "auto", hot, on_day=watch)
     fits = [e["msg"] for e in opt.st["log"] if "Ekvitermní křivka" in e["msg"]]
     print(f"[7] Proměnlivé počasí: pásma {({k: (v['base'], v['state']) for k, v in opt.st['curve'].items()})}")
     for m in fits:
         print("     -", m)
-    lastw = summarize(tr.window(START + timedelta(days=118), START + timedelta(days=125)))
+    lastw = summarize(tr.window(START + timedelta(days=128), START + timedelta(days=135)))
     print(f"    body teď {h.w_hi:.0f}/{h.w_lo:.0f} (rozsah horní {min(seen['hi']):.0f}–{max(seen['hi']):.0f}), korekce {h.korekce}, "
           f"pod požadovanou {lastw['below_frac'] * 100:.1f} % času")
     assert fits, "křivka se měla proložit"

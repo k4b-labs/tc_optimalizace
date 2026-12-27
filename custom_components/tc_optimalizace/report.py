@@ -2,7 +2,7 @@
 
 Před = celé dny měření výchozího stavu. Po = celé dny od nalezení nejlepšího nastavení; dokud hledání běží,
 posledních 14 dní (průběžný výsledek). Srovnávají se jen dny s podobnou venkovní teplotou a hodnoty závislé
-na počasí se přepočítají na denostupně. Nejistota je 95% interval z rozdílů mezi dny (jackknife po dnech).
+na počasí se přepočítají (teplo na denostupně, počty startů podle toho, jak se v tomto domě mění s venkovní teplotou). Nejistota je 95% interval z rozdílů mezi dny (jackknife po dnech).
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ MIN_DD = 3.0            # topný den
 OUT_TOL = 1.0           # o kolik °C smí den přesahovat rozsah venkovních teplot druhého období
 RUNNING_DAYS = 14
 MAX_AFTER = 90
-WEATHER = ("an", "starts", "pump", "e_h")
+WX_TOL = 3.0            # pro vliv venkovní teploty na počty stačí dny o něco vzdálenější
 CAP_DAY = 0.1           # den s větším podílem omezeného výkonu: spotřebu nejde z výkonu v % odhadnout
 
 
@@ -49,18 +49,18 @@ def _metrics(b: dict) -> dict:
     return score.metrics(summarize(b))
 
 
-def _changes(m: dict, ref: dict) -> dict[str, float | None]:
-    ch = score.changes(m, ref)
+def _changes(m: dict, ref: dict, wx: dict | None) -> dict[str, float | None]:
+    ch = score.changes(m, ref, wx=wx)
     for k in ("an_run", "cop"):
         ch[k] = m[k] / ref[k] - 1 if m.get(k) and ref.get(k) else None
     return ch
 
 
-def _with_ci(base: list[dict], after: list[dict]) -> dict[str, dict]:
+def _with_ci(base: list[dict], after: list[dict], wx: dict | None = None) -> dict[str, dict]:
     m0, m1 = _metrics(_merge(base)), _metrics(_merge(after))
-    main = _changes(m1, m0)
+    main = _changes(m1, m0, wx)
     var = {k: 0.0 for k in main}
-    for group, make in ((base, lambda b: _changes(m1, _metrics(b))), (after, lambda b: _changes(_metrics(b), m0))):
+    for group, make in ((base, lambda b: _changes(m1, _metrics(b), wx)), (after, lambda b: _changes(_metrics(b), m0, wx))):
         n = len(group)
         vals = [make(b) for b in _leave_one_out(group)]
         for k in main:
@@ -97,12 +97,14 @@ def build(tr: Tracker, st: dict, now: datetime) -> dict[str, Any]:
     temp = lambda b: b["out_sum"] / b["out_n"] if b["out_n"] else None  # noqa: E731
     base, after = ({d: b for d, b in g.items() if temp(b) is not None} for g in (base, after))
 
-    def near(group: dict, other: dict) -> dict:
+    def near(group: dict, other: dict, tol: float = OUT_TOL) -> dict:
         if not other:
             return {}
         t = [temp(b) for b in other.values()]
-        return {d: b for d, b in group.items() if min(t) - OUT_TOL <= temp(b) <= max(t) + OUT_TOL}
+        return {d: b for d, b in group.items() if min(t) - tol <= temp(b) <= max(t) + tol}
     ub, ua = near(base, after), near(after, base)
+
+    wx = score.weather([list(near(base, ub, WX_TOL).values()), list(near(after, ub, WX_TOL).values())])
 
     # měřák příkonu se použije, jen když měřil v obou obdobích, jinak se porovnává odhad s odhadem
     used = [*ub.values(), *ua.values()]
@@ -124,11 +126,11 @@ def build(tr: Tracker, st: dict, now: datetime) -> dict[str, Any]:
         return out
     m0, m1 = out["base"]["m"], out["after"]["m"]
     dd = (m0["dd"] + m1["dd"]) / 2
-    norm = {k: [x[k] / x["dd"] * dd if x.get(k) is not None else None for x in (m0, m1)] for k in WEATHER}
-    norm["starts"] = [x["starts_h"] / x["dd"] * dd + x["starts_d"] for x in (m0, m1)]      # starty s TUV na počasí nezávisí
+    norm = {k: [score.at_weather(x, o, k, wx) for x, o in ((m0, m1), (m1, m0))] for k in ("an", "pump", "e_h", "starts_h")}
+    norm["starts"] = [h + x["starts_d"] for h, x in zip(norm.pop("starts_h"), (m0, m1))]   # starty s TUV na počasí nezávisí
     norm["tuv"] = [m0["tuv"], m1["tuv"]]
     norm["e"] = [(x["e_h"] or 0) / x["dd"] * dd + (x["e_d"] or 0) for x in (m0, m1)]
-    changes = _with_ci(list(ub.values()), list(ua.values()))
+    changes = _with_ci(list(ub.values()), list(ua.values()), wx)
     guess = score.blind(m1, m0)
     if guess and changes["e"]["v"] is not None:
         norm["e"][1] = norm["e"][0] * (1 + changes["e"]["v"])

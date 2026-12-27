@@ -559,7 +559,7 @@ class Runtime:
             "cap_min_out": self.opt.cap_min_out(), "safe_until": st["safe_until"], "exp": st["exp"],
             "exp_arm": self.opt.exp_arm(now), "originals": st["originals"], "writes": self.opt.writes_today(now), "writelog": st["writelog"][-150:][::-1],
             "manual": st["manlog"][-150:][::-1],
-            "report": self.report_data(now),
+            "report": self.report_data(now), "wx": self.opt._weather(now, tr),
             "baseline": base, "baseline_start": st["baseline_start"], "baseline_end": st["baseline_end"],
             "recent": recent, "today": self.snap.get("today"),
             "h24": self.snap.get("h24"), "days": days, "hours": hours, "log": st["log"][-80:][::-1],
