@@ -1,6 +1,6 @@
 <p align="center">
   Do you like my work? I'll be glad for any support. ❤️<br>
-  <a href="https://github.com/sponsors/k4b-labs"><img src="https://img.shields.io/badge/Sponsor_on-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub Sponsors"></a>
+  <a href="https://github.com/sponsors/K4BlOs"><img src="https://img.shields.io/badge/Sponsor_on-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub Sponsors"></a>
 </p>
 
 # Heat Pump Optimization (TČ Optimalizace)
@@ -347,7 +347,7 @@ All of them need an environment with the `homeassistant` package.
 The integration is free. If it saves you time, I'll be glad of support through GitHub Sponsors, one-time or monthly.
 Once a month the integration shows a reminder, which you can turn off in the settings.
 
-<p align="center"><a href="https://github.com/sponsors/k4b-labs"><img src="https://img.shields.io/badge/Sponsor_on-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub Sponsors"></a></p>
+<p align="center"><a href="https://github.com/sponsors/K4BlOs"><img src="https://img.shields.io/badge/Sponsor_on-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub Sponsors"></a></p>
 
 ---
 
@@ -365,7 +365,7 @@ a podlahovým topením bez směšovacího ventilu. Čte a zapisuje přes integra
 
 <p align="center">
   Líbí se vám moje práce? Budu rád za jakoukoli podporu. ❤️<br>
-  <a href="https://github.com/sponsors/k4b-labs"><img src="https://img.shields.io/badge/Podpořit_na-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Podpořit na GitHub Sponsors"></a>
+  <a href="https://github.com/sponsors/K4BlOs"><img src="https://img.shields.io/badge/Podpořit_na-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Podpořit na GitHub Sponsors"></a>
 </p>
 
 **Obsah:** [Co je potřeba](#co-je-potřeba) · [Instalace](#instalace) · [První dny](#první-dny) · [Režimy](#režimy) ·
@@ -695,4 +695,4 @@ Všechny potřebují prostředí s balíkem `homeassistant`.
 Integrace je zdarma. Pokud vám šetří čas, budu rád za podporu přes GitHub Sponsors, jednorázově i měsíčně.
 Jednou za měsíc se ukáže připomínka, kterou jde v nastavení vypnout.
 
-<p align="center"><a href="https://github.com/sponsors/k4b-labs"><img src="https://img.shields.io/badge/Podpořit_na-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Podpořit na GitHub Sponsors"></a></p>
+<p align="center"><a href="https://github.com/sponsors/K4BlOs"><img src="https://img.shields.io/badge/Podpořit_na-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Podpořit na GitHub Sponsors"></a></p>

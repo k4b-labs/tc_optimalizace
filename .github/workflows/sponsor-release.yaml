@@ -20,7 +20,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           gh release view "$TAG" -R "$REPO" --json body -q .body > notes.md
-          if grep -q "github.com/sponsors/k4b-labs" notes.md; then exit 0; fi
+          if grep -q "github.com/sponsors/K4BlOs" notes.md; then exit 0; fi
           cat >> notes.md <<'EOF'
 
           ---
@@ -28,7 +28,7 @@ jobs:
           <p align="center">
             Líbí se vám moje práce? Budu rád za jakoukoli podporu. ❤️<br>
             Like my work? Any support is appreciated.<br>
-            <a href="https://github.com/sponsors/k4b-labs"><img src="https://img.shields.io/badge/Sponsor_on-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub Sponsors"></a>
+            <a href="https://github.com/sponsors/K4BlOs"><img src="https://img.shields.io/badge/Sponsor_on-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub Sponsors"></a>
           </p>
           EOF
           gh release edit "$TAG" -R "$REPO" --notes-file notes.md

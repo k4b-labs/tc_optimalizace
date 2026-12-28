@@ -31,7 +31,7 @@ jobs:
           <p align="center">
             Líbí se vám moje práce? Budu rád za jakoukoli podporu. ❤️<br>
             Like my work? Any support is appreciated.<br>
-            <a href="https://github.com/sponsors/k4b-labs"><img src="https://img.shields.io/badge/Sponsor_on-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub Sponsors"></a>
+            <a href="https://github.com/sponsors/K4BlOs"><img src="https://img.shields.io/badge/Sponsor_on-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub Sponsors"></a>
           </p>
           EOF
           gh release create "$TAG" --title "$TAG" --notes-file notes.md --verify-tag

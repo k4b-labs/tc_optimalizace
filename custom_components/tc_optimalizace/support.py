@@ -15,7 +15,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 CONF_SUPPORT_REMINDER = "support_reminder"
-SPONSORS_URL = "https://github.com/sponsors/k4b-labs"
+SPONSORS_URL = "https://github.com/sponsors/K4BlOs"
 REMIND_EVERY = timedelta(days=30)
 CHECK_EVERY = timedelta(hours=6)
 
